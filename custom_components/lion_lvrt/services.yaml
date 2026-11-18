@@ -63,6 +63,9 @@ configure_slot:
         boolean:
     shipping_pct:
       name: Shipping state of charge
+      description: >-
+        Percent of the capacity just measured that the recharge puts back.
+        Default 30%, the safe level for shipping and long-term storage.
       selector:
         number:
           min: 0

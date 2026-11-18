@@ -87,7 +87,9 @@ CONFIGURE_SCHEMA = vol.Schema(
             vol.Coerce(float), vol.Range(min=0, max=10)
         ),
         vol.Optional("auto_recharge", default=False): cv.boolean,
-        vol.Optional("shipping_pct", default=60.0): vol.All(
+        # 30%: the safe shipping and storage state of charge. Matches the
+        # tester's own default (SHIPPING_PCT_DEFAULT) from firmware 0.3.1.
+        vol.Optional("shipping_pct", default=30.0): vol.All(
             vol.Coerce(float), vol.Range(min=0, max=100)
         ),
         vol.Optional("max_duration_minutes", default=0): vol.All(
