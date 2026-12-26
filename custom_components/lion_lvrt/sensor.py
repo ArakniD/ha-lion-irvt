@@ -35,7 +35,7 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, SlotState, StatusBit
+from .const import DOMAIN, SlotFault, SlotState, StatusBit
 from .coordinator import LionCoordinator
 from .entity import LionEntity, LionSlotEntity
 from .protocol.ble import SlotStatus, UnitStatus
@@ -135,11 +135,7 @@ SLOT_SENSORS: tuple[SlotSensorDescription, ...] = (
         key="fault",
         translation_key="fault",
         device_class=SensorDeviceClass.ENUM,
-        options=[
-            "none", "over_temp", "under_temp", "over_current", "cmpss_trip",
-            "gpio_trip", "timeout", "bts_offline", "unit_state", "no_cell",
-            "cell_reversed", "comms", "over_voltage", "disconnect",
-        ],
+        options=[f.name.lower() for f in SlotFault],
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda s: s.fault.name.lower(),
     ),
