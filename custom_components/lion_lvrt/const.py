@@ -173,6 +173,8 @@ class SlotFault(IntEnum):
     # The unit stopped a running slot with group-disconnect set: its two
     # voltage readings disagreed, or a group member strayed.
     DISCONNECT = 13
+    # The unit shows the slot stopped without having ended the run.
+    BTS_STOPPED = 14
 
 
 class CellChemistry(IntEnum):
@@ -230,6 +232,8 @@ class StatusBit(IntFlag):
     BALANCING = 1 << 19
     READY = 1 << 20
     SOFT_START = 1 << 21
+    #: Running below its set current to hold the input bus in its window.
+    BUS_LIMITED = 1 << 22
 
     PAUSED = 1 << 15
     WD_TRIPPED = 1 << 17
