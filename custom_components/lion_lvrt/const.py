@@ -175,6 +175,9 @@ class SlotFault(IntEnum):
     DISCONNECT = 13
     # The unit shows the slot stopped without having ended the run.
     BTS_STOPPED = 14
+    # The cell will not fill: it rested too low after two charges, or took 1.3
+    # times its rated capacity without the charge ending.
+    NOT_FULL = 15
 
 
 class CellChemistry(IntEnum):
