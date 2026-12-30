@@ -75,6 +75,7 @@ class LionCoordinator(DataUpdateCoordinator[DeviceSnapshot]):
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name=f"{DOMAIN} {entry.title}",
             update_interval=timedelta(seconds=scan_interval_s),
         )

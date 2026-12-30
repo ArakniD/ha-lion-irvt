@@ -35,7 +35,12 @@ abort-all button, and the four input-bus thresholds.
 
 Services: `configure_slot`, `set_serial`, `set_mode`, `resume_slot`,
 `calibration_command`, `get_result`, `sync_models`, `delete_model`,
-`assign_code`, `clear_code`, `get_cycles`.
+`assign_code`, `clear_code`, `get_cycles`, `scan`, `command`, `reassign`.
+
+And a permanent [cycle history](#cycle-history-dashboard-cards-and-labels) with
+three dashboard cards: a live chart and controls per slot, each cell's last
+discharge against others of its type, and a list of tested cells to print
+barcode labels from.
 
 **Front-panel runs show up too.** The tester can also be driven from its own
 rotary encoder and display. A charge or discharge started there reports the
@@ -64,7 +69,7 @@ HACS offers the tagged releases and the `main` branch. Take a release unless
 you are testing a change: `main` moves with the firmware and can be ahead of
 the tester you have.
 
-Needs Home Assistant **2024.4** or later. The brand icon in
+Needs Home Assistant **2025.1** or later. The brand icon in
 `custom_components/lion_lvrt/brand/` is shown from **2026.3**; older releases
 show the generic integration icon and are otherwise unaffected.
 
@@ -245,6 +250,7 @@ Each event carries:
 | `counter_source` | `bts`, or `proxy` on a build whose accumulators are never populated |
 | `voltage_start_v`, `voltage_end_v`, `voltage_rested_v` | at the start, under load at the end, and after the current stopped |
 | `voltage_min_v`, `voltage_max_v`, `temp_max_c`, `current_max_a` | the envelope seen during the run |
+| `temp_start_c`, `temp_rise_c` | cell temperature at the start, and how far the peak rose above it |
 | `code`, `serial`, `model`, `chemistry`, `capacity_mah` | the cell this is filed under, and its profile |
 | `timestamp`, `tester`, `address`, `entry_id` | when and which unit |
 
@@ -298,6 +304,75 @@ This only touches cycles that have no code, so a late scan can never
 overwrite an attribution that was already right. The event that already
 fired is unchanged — the relabel applies to the stored tail, so prefer
 scanning before the run when the record matters.
+
+---
+
+## Cycle history, dashboard cards and labels
+
+Every charge and discharge is sampled every 3 s and kept for good in
+`bts_log.db` in your Home Assistant config folder, under the cell's barcode if
+one was scanned and under a run number if not. It keeps working with the tester
+switched off, so you can look at cells and print labels at any time.
+
+### Cards
+
+The cards load by themselves; there is no dashboard resource to add.
+
+```yaml
+type: custom:bts-slot-card       # live chart, start / stop / charge / discharge / scan
+slot: 1                          # front-panel number, 1-8
+```
+```yaml
+type: custom:bts-history-card    # one cell's last discharge
+```
+```yaml
+type: custom:bts-cells-card      # every tested cell, and label printing
+```
+
+**The shaded band compares like with like.** It is the spread of finished
+cycles of the same cell type, in the same direction, at the same current
+(within 6 %). The type is the part of the barcode before the number:
+`VTC5-002051` is a `VTC5`, and is never compared with a `VTC5A`. A cell with no
+type - not scanned, and no model set on the slot - gets no band.
+
+Scanning a cell into an idle slot sets the slot up for that type. With the
+slot's **Auto start** switch on it also starts the test. The switch is off
+until you turn it on.
+
+### Printing labels
+
+On the cells card, sort by any column, tick the cells worth keeping and press
+**Print labels**. You get a PDF for A4 sheets of 30 labels, 3 x 10, each
+63.5 x 26.5 mm. Print it at 100 %, not "fit to page". To use up a sheet that
+already has labels missing, set **First free label**; labels are counted across,
+then down. If your printer is off by a millimetre, correct it under **Printer
+alignment**.
+
+| On the label | |
+|---|---|
+| mAh, mWh | the newest discharge that ran to its end |
+| ΔT | start to peak temperature of the charge before it |
+| ΔT with `*` | reads low, so do not compare it: the charge started part-full (under 70 % of the capacity), or the cell was still warm |
+
+The recharge to storage level after a test is never used for ΔT, because it
+starts on a cell still hot from the discharge.
+
+### Moving from the separate `bts_log` integration
+
+This replaces the BTS Cycle Log integration and reads the same database, so no
+history is lost and nothing needs importing. While the old one is still set up,
+the history here stays off and a repair notice says so. To switch over:
+
+1. Take a copy of `bts_log.db`.
+2. Remove `bts_log:` from `configuration.yaml`.
+3. Remove `/local/bts/bts-cards.js` under **Settings > Dashboards > Resources**.
+4. Restart Home Assistant, then turn **Auto start** back on for the slots you
+   want it on.
+
+Existing dashboards keep working: the card names are the same. Automations that
+call `bts_log.scan` or `bts_log.command` need `lion_lvrt.` and `slot_number`
+instead of `slot`. `sensor.bts_slot_N_serial` is replaced by each slot's
+**Assigned cell code** sensor.
 
 ---
 
@@ -424,11 +499,18 @@ custom_components/lion_lvrt/
   coordinator.py    polling + notification fan-out
   cycles.py         completed-cycle detection, no Home Assistant imports
   assignments.py    cell codes per slot, and the recent cycle tail
-  sensor.py  binary_sensor.py  select.py  button.py  number.py
+  history.py        the permanent cycle log: sampler, scan workflow
+  history_store.py  its database, no Home Assistant imports
+  history_api.py    what the cards read, and the cards' own files
+  labels.py         label sheets as PDF, no Home Assistant imports
+  frontend/         the cards, and the libraries they use
+  sensor.py  binary_sensor.py  select.py  button.py  number.py  switch.py
   config_flow.py  services.py  const.py
 tests/
   simulator/        the fake unit
   test_protocol.py  test_registers.py  test_transport.py
   test_device.py    test_homeassistant.py  test_models.py
-  test_cycles.py
+  test_cycles.py    test_history.py  test_history_store.py  test_labels.py
+tools/
+  import_history.py one-off: fill bts_log.db from the recorder
 ```

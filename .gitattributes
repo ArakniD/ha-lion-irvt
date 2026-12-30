@@ -1,3 +1,6 @@
 # Auto detect text files and normalise to LF in the repository, matching
 # the Lion-IRVT repo this was split from.
 * text=auto
+
+# Published builds, kept byte for byte.
+custom_components/lion_lvrt/frontend/vendor/** -text linguist-vendored

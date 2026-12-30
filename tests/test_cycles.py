@@ -111,6 +111,17 @@ def test_direction_needs_running() -> None:
 # --- cycle detection --------------------------------------------------------
 
 
+def test_temperature_rise_is_start_to_peak() -> None:
+    """A cell cools through the CV tail, so the end reading is not the peak."""
+    watcher = CycleWatcher()
+    for temp in (24.0, 36.8, 34.2):
+        watcher.observe(snap(status(bits=RUNNING_CHARGE, current=2.6, temp=temp)))
+    done = watcher.observe(snap(status(bits=int(StatusBit.STOPPED), temp=33.0)))
+    assert done[0]["temp_start_c"] == 24.0
+    assert done[0]["temp_max_c"] == 36.8
+    assert done[0]["temp_rise_c"] == 12.8
+
+
 def test_a_discharge_that_stops_is_one_cycle() -> None:
     watcher = CycleWatcher()
     assert watcher.observe(snap(status(bits=RUNNING_DISCHARGE, current=-2.5))) == []

@@ -133,7 +133,10 @@ def _install_ha_stubs() -> None:
         ),
     )
     module("homeassistant.helpers")
-    module("homeassistant.helpers.config_validation", string=str, boolean=bool)
+    module("homeassistant.helpers.config_validation", string=str, boolean=bool,
+           config_entry_only_config_schema=lambda domain: None)
+    module("homeassistant.helpers.typing", ConfigType=dict)
+    module("homeassistant.loader", async_get_integration=None)
     module("homeassistant.helpers.storage", Store=_Store)
     module("homeassistant.helpers.device_registry", DeviceInfo=dict)
     module("homeassistant.helpers.entity_platform", AddEntitiesCallback=_Sentinel)
@@ -172,6 +175,22 @@ def _install_ha_stubs() -> None:
 
 if not HA_AVAILABLE:
     _install_ha_stubs()
+
+
+@pytest.fixture
+def ha_env(hass, tmp_path, enable_custom_integrations):
+    """A Home Assistant that can load this integration without a radio.
+
+    Its config directory is a temporary one, because the cycle history opens a
+    database there.
+    """
+    from pytest_homeassistant_custom_component.common import (
+        MockModule,
+        mock_integration,
+    )
+
+    hass.config.config_dir = str(tmp_path)
+    mock_integration(hass, MockModule("bluetooth_adapters"))
 
 
 @pytest.fixture

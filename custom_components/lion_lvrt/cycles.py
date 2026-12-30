@@ -122,6 +122,7 @@ class _Segment:
     voltage_start_v: float
     voltage_min_v: float
     voltage_max_v: float
+    temp_start_c: float
     temp_max_c: float
     current_max_a: float
     samples: int = 0
@@ -160,6 +161,7 @@ def _open(status: SlotStatus, direction: str) -> _Segment:
         voltage_start_v=status.voltage_v,
         voltage_min_v=status.voltage_v,
         voltage_max_v=status.voltage_v,
+        temp_start_c=status.temp_c,
         temp_max_c=status.temp_c,
         current_max_a=abs(status.current_a),
     )
@@ -263,7 +265,11 @@ class CycleWatcher:
             "voltage_rested_v": round(status.voltage_v, 3),
             "current_max_a": round(segment.current_max_a, 3),
             "current_end_a": round(final.current_a, 3),
+            "temp_start_c": round(segment.temp_start_c, 1),
             "temp_max_c": round(segment.temp_max_c, 1),
+            # Start to peak, not start to end: a cell cools through the CV
+            # tail of a charge, so the end reading understates the heating.
+            "temp_rise_c": round(segment.temp_max_c - segment.temp_start_c, 1),
             "temp_end_c": round(final.temp_c, 1),
             # The engine's own progress against the configured capacity, as
             # it stood on the last running sample. Can exceed 100% on a cell

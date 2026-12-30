@@ -1,0 +1,235 @@
+"""The cycle history inside Home Assistant: sampler, services, HTTP API.
+
+Needs the real Home Assistant; see tests/conftest.py.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from unittest.mock import patch
+
+import pytest
+
+from tests.conftest import requires_ha
+
+pytestmark = [requires_ha, pytest.mark.usefixtures("ha_env")]
+
+try:
+    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.helpers import issue_registry as ir
+    from homeassistant.setup import async_setup_component
+except ImportError:  # pragma: no cover
+    pass
+
+from custom_components.lion_lvrt.const import DOMAIN
+from tests.simulator.unit import SimulatedUnit
+
+
+@pytest.fixture
+def mock_entry():
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    return MockConfigEntry(
+        domain=DOMAIN,
+        title="Bench tester",
+        data={"transport": "ble", "address": "AA:BB:CC:DD:EE:FF", "slot_count": 8},
+    )
+
+
+@pytest.fixture
+async def history(hass, ha_env):
+    """The history as it runs with no tester set up."""
+    from custom_components.lion_lvrt.history import DATA_HISTORY
+
+    assert await async_setup_component(hass, DOMAIN, {})
+    return hass.data[DATA_HISTORY]
+
+
+async def _tester(hass, mock_entry, unit):
+    from custom_components.lion_lvrt.services import async_register_services
+    from tests.test_homeassistant import _setup
+
+    coordinator, _ = await _setup(hass, mock_entry, unit)
+    async_register_services(hass)
+    return coordinator
+
+
+async def _run(hass, coordinator, history, unit, slot: int, *, ticks: int = 30) -> None:
+    """Discharge ``slot`` (0-based) long enough to be a cycle, then stop it."""
+    await coordinator.device.async_discharge(slot)
+    unit.slots[slot].discharge_mah = 2450.0
+    unit.slots[slot].discharge_mwh = 8700.0
+    unit.slots[slot].discharge_seconds = 3600.0
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    with patch("custom_components.lion_lvrt.history.time") as clock:
+        for k in range(ticks):
+            clock.time.return_value = 1_800_000_000.0 + 3 * k
+            await history.async_tick()
+        await coordinator.device.async_stop(slot)
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+        clock.time.return_value += 3
+        await history.async_tick()
+
+
+async def test_a_scanned_cell_is_logged_under_its_code(
+    hass, history, mock_entry
+) -> None:
+    unit = SimulatedUnit()
+    coordinator = await _tester(hass, mock_entry, unit)
+
+    response = await hass.services.async_call(
+        DOMAIN, "scan", {"slot_number": 3, "code": "vtc5-000417"},
+        blocking=True, return_response=True,
+    )
+    assert response["code"] == "VTC5-000417"
+    assert not unit.slots[2].running  # Auto start is off until turned on
+    assert coordinator.assignments.data.code_for(2) == "VTC5-000417"
+
+    await _run(hass, coordinator, history, unit, 2)
+    (run,) = history.store.runs_for_serial("VTC5-000417")
+    assert (run["slot"], run["cell_type"], run["direction"]) == (3, "VTC5", "discharge")
+    assert run["ended"] is not None
+
+
+async def test_ticks_that_overlap_open_one_run(hass, history, mock_entry) -> None:
+    """The sampler timer does not wait for a slow disk."""
+    unit = SimulatedUnit()
+    coordinator = await _tester(hass, mock_entry, unit)
+    await coordinator.device.async_discharge(0)
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    await asyncio.gather(*(history.async_tick() for _ in range(5)))
+    assert len(history.store.open_runs()) == 1
+
+
+async def test_runs_left_open_are_cleaned_up_at_start(hass, history) -> None:
+    from custom_components.lion_lvrt.history import CycleHistory
+
+    for started in (1000.0, 1005.0):
+        history.store.open_run(started=started, slot=5, direction="charge")
+    again = CycleHistory(hass, history.store)
+    await again.async_start()
+    assert history.store.open_runs() == []
+
+
+async def test_a_code_assigned_elsewhere_is_followed(hass, history, mock_entry) -> None:
+    await _tester(hass, mock_entry, SimulatedUnit())
+    await hass.services.async_call(
+        DOMAIN, "assign_code", {"slot": 1, "code": "VTC6-000001"}, blocking=True
+    )
+    await hass.async_block_till_done()
+    assert history.codes[2]["cell_type"] == "VTC6"
+
+    await hass.services.async_call(DOMAIN, "clear_code", {"slot": 1}, blocking=True)
+    await hass.async_block_till_done()
+    assert 2 not in history.codes
+
+
+async def test_auto_start_runs_the_test_on_the_scanned_slot(
+    hass, history, mock_entry
+) -> None:
+    unit = SimulatedUnit()
+    await _tester(hass, mock_entry, unit)
+    switch = history.eid(4, "auto")
+    assert hass.states.get(switch).state == "off"
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": switch}, blocking=True
+    )
+
+    response = await hass.services.async_call(
+        DOMAIN, "scan", {"slot_number": 4, "code": "VTC5-000001"},
+        blocking=True, return_response=True,
+    )
+    assert response["action"] == "slot configured and test started", response
+    assert [s.index for s in unit.slots if s.state.is_active] == [3]
+
+
+async def test_a_command_without_a_tester_is_refused(hass, history) -> None:
+    with pytest.raises(HomeAssistantError, match="not found"):
+        await hass.services.async_call(
+            DOMAIN, "command", {"slot_number": 1, "action": "start"}, blocking=True
+        )
+
+
+async def test_the_old_integration_keeps_this_one_off(hass) -> None:
+    """Both would write every run into the same database."""
+    from custom_components.lion_lvrt import history
+
+    async def found(_hass):
+        return {"bts_log": object()}
+
+    with patch.object(history, "async_get_custom_components", found):
+        # The tester itself still sets up.
+        assert await async_setup_component(hass, DOMAIN, {"bts_log": None})
+    assert history.DATA_HISTORY not in hass.data
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "bts_log_present")
+
+
+# --- HTTP -------------------------------------------------------------------
+
+
+async def test_a_label_sheet_opens_through_a_signed_path(
+    hass, history, hass_client, hass_client_no_auth, hass_ws_client
+) -> None:
+    pytest.importorskip("reportlab")
+    from tests.test_history_store import add_run
+
+    add_run(history.store, "VTC5-000001", "charge", 1000)
+    add_run(history.store, "VTC5-000001", "discharge", 2000)
+    client = await hass_client()
+
+    response = await client.get("/api/lion_lvrt/summaries")
+    (cell,) = (await response.json())["cells"]
+    assert (cell["serial"], cell["temp_rise_c"]) == ("VTC5-000001", 7.0)
+
+    response = await client.post(
+        "/api/lion_lvrt/labels", json={"serials": ["VTC5-000001"], "skip": 4}
+    )
+    assert response.status == 200
+    path = f"/api/lion_lvrt/labels/{(await response.json())['id']}"
+
+    socket = await hass_ws_client(hass)
+    await socket.send_json({"id": 1, "type": "auth/sign_path", "path": path})
+    signed = (await socket.receive_json())["result"]["path"]
+
+    browser_tab = await hass_client_no_auth()
+    assert (await browser_tab.get(path)).status == 401
+    response = await browser_tab.get(signed)
+    assert response.status == 200
+    assert response.content_type == "application/pdf"
+    assert (await response.read()).startswith(b"%PDF")
+
+
+async def test_labels_are_refused_for_a_cell_never_logged(
+    hass, history, hass_client
+) -> None:
+    client = await hass_client()
+    response = await client.post(
+        "/api/lion_lvrt/labels", json={"serials": ["VTC5-999999"]}
+    )
+    assert response.status == 400
+    assert "VTC5-999999" in (await response.json())["message"]
+
+
+async def test_the_api_answers_with_the_tester_off(hass, history, hass_client) -> None:
+    from tests.test_history_store import add_run
+
+    run = add_run(history.store, "VTC5-000001", "discharge", 1000)
+    add_run(history.store, "VTC5-000002", "discharge", 2000)
+    add_run(history.store, "VTC6-000001", "discharge", 3000)
+    client = await hass_client()
+
+    slot = await (await client.get("/api/lion_lvrt/slot/1")).json()
+    assert slot["status"]["available"] is False
+    assert slot["run"]["cell_type"] == "VTC6"
+    assert slot["population"]["n"] == 0
+
+    one = await (await client.get("/api/lion_lvrt/run?serial=VTC5-000001")).json()
+    assert one["run"]["id"] == run["id"]
+    assert [f["serial"] for f in one["population"]["finals"]] == ["VTC5-000002"]
+
+    assert (await client.get("/api/lion_lvrt/slot/9")).status == 404
+    assert (await client.get("/lion_lvrt_static/bts-cards.js")).status == 200

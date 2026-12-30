@@ -16,3 +16,8 @@ pytest-homeassistant-custom-component>=0.13.180
 # CAN transport is optional at runtime and imported lazily, but the tests
 # exercise its codec, which needs no hardware.
 python-can>=4.3.0
+# The cycle history serves its cards through the frontend.
+home-assistant-frontend
+
+# Draws the label sheets.
+reportlab>=4.2.0

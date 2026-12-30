@@ -79,7 +79,15 @@ class LionSlotEntity(CoordinatorEntity[LionCoordinator]):
     @property
     def device_info(self) -> DeviceInfo:
         entry_id = self.coordinator.entry.entry_id
-        info = DeviceInfo(
+        # The parent is created in async_setup_entry before any platform is
+        # set up, so the lookup finds it. If it somehow does not, the slot
+        # still registers - it just is not nested under the tester.
+        via: dict[str, object] = {}
+        if not _HAS_VIA_DEVICE_ID:
+            via["via_device"] = (DOMAIN, entry_id)
+        elif parent := self._tester_device():
+            via["via_device_id"] = parent.id
+        return DeviceInfo(
             identifiers={(DOMAIN, f"{entry_id}_slot{self._slot}")},
             # Front-panel slots are 1-based; the wire is 0-based. Naming the
             # entity the way the panel is labelled avoids an off-by-one every
@@ -87,20 +95,18 @@ class LionSlotEntity(CoordinatorEntity[LionCoordinator]):
             name=f"Slot {self._slot + 1}",
             manufacturer="Lion IRVT",
             model="Battery test slot",
+            **via,
         )
-        # The parent is created in async_setup_entry before any platform is
-        # set up, so the lookup finds it. If it somehow does not, the slot
-        # still registers - it just is not nested under the tester.
-        parent = None
-        if _HAS_VIA_DEVICE_ID:
-            parent = dr.async_get(self.coordinator.hass).async_get_device(
-                identifiers={(DOMAIN, entry_id)}
-            )
-        if parent is not None:
-            info["via_device_id"] = parent.id
-        elif not _HAS_VIA_DEVICE_ID:
-            info["via_device"] = (DOMAIN, entry_id)
-        return info
+
+    def _tester_device(self) -> dr.DeviceEntry | None:
+        registry = dr.async_get(self.coordinator.hass)
+        entry_id = self.coordinator.entry.entry_id
+        identifier = (DOMAIN, entry_id)
+        # async_get_device stops working in Home Assistant 2027.8.0, and what
+        # replaces it is not in the oldest version hacs.json allows.
+        if hasattr(registry, "async_get_device_by_identifier"):
+            return registry.async_get_device_by_identifier(identifier, entry_id)
+        return registry.async_get_device(identifiers={identifier})
 
     @property
     def available(self) -> bool:

@@ -11,13 +11,15 @@ import pytest
 
 from tests.conftest import requires_ha
 
-pytestmark = requires_ha
+pytestmark = [requires_ha, pytest.mark.usefixtures("ha_env")]
 
 # Imported lazily: at module scope these would fail collection on a machine
 # without Home Assistant, before the skip marker could take effect.
 if True:  # pragma: no cover - import guard only
     try:
+        from homeassistant.config_entries import ConfigEntryState
         from homeassistant.exceptions import HomeAssistantError
+        from homeassistant.setup import async_setup_component
         from pytest_homeassistant_custom_component.common import MockConfigEntry
     except ImportError:  # pragma: no cover
         MockConfigEntry = None  # type: ignore[assignment]
@@ -55,7 +57,11 @@ async def _setup(hass, mock_entry, unit: SimulatedUnit, **client_kwargs):
     from custom_components.lion_lvrt.device import LionDevice
     from custom_components.lion_lvrt.transport.ble import BleTransport
 
+    assert await async_setup_component(hass, DOMAIN, {})
     mock_entry.add_to_hass(hass)
+    # Home Assistant only allows the first refresh and the platform set-up
+    # from inside an entry's own set-up.
+    mock_entry.mock_state(hass, ConfigEntryState.SETUP_IN_PROGRESS)
     client = FakeBleClient(unit, **client_kwargs)
     device = LionDevice(BleTransport(lambda: client), slot_count=unit.slot_count)
     await device.async_connect()
@@ -66,6 +72,7 @@ async def _setup(hass, mock_entry, unit: SimulatedUnit, **client_kwargs):
 
     from custom_components.lion_lvrt import PLATFORMS
 
+    mock_entry.mock_state(hass, ConfigEntryState.LOADED)
     await hass.config_entries.async_forward_entry_setups(mock_entry, PLATFORMS)
     await hass.async_block_till_done()
     return coordinator, unit
@@ -199,7 +206,7 @@ async def test_abort_all_stops_every_slot(hass, mock_entry) -> None:
         await coordinator.device.async_discharge(slot)
 
     await hass.services.async_call(
-        "button", "press", {"entity_id": "button.bench_tester_abort_all"},
+        "button", "press", {"entity_id": "button.bench_tester_abort_all_slots"},
         blocking=True,
     )
     assert not any(s.running for s in unit.slots)
@@ -530,6 +537,7 @@ async def test_coordinator_warns_when_polling_is_too_slow(
 
     unit = SimulatedUnit(host_watchdog_s=10.0)
     mock_entry.add_to_hass(hass)
+    mock_entry.mock_state(hass, ConfigEntryState.SETUP_IN_PROGRESS)
     device = LionDevice(BleTransport(lambda: FakeBleClient(unit)))
     await device.async_connect()
 

@@ -124,6 +124,15 @@
       "capacity": { "name": "Capacity" },
       "charge_c": { "name": "Charge C-rate" },
       "discharge_c": { "name": "Discharge C-rate" }
+    },
+    "switch": {
+      "auto_start": { "name": "Auto start" }
+    }
+  },
+  "issues": {
+    "bts_log_present": {
+      "title": "Remove the old BTS Cycle Log integration",
+      "description": "Cycle history, the dashboard cards and label printing are now part of this integration, but they stay off while the separate `bts_log` integration is set up, because both would write to the same database.\n\nTo switch over: remove the `bts_log:` line from configuration.yaml, remove the dashboard resource `/local/bts/bts-cards.js`, and restart Home Assistant. Your history in `bts_log.db` is kept and used as it is."
     }
   }
 }

@@ -400,3 +400,86 @@ get_cycles:
       name: Tester
       selector:
         text:
+
+scan:
+  name: Scan cell into slot
+  description: >-
+    Bind a scanned cell label (TYPE-NUMBER, e.g. VTC6-002384) to a slot. If
+    the slot is running, the current test is filed under it. If not, the slot
+    is set up for the cell type with a recharge to 30%, and the test starts
+    when the slot's Auto start switch is on.
+  fields:
+    slot_number:
+      name: Slot number
+      description: The front-panel slot number, 1 to 8.
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 8
+          mode: box
+    code:
+      name: Cell code
+      required: true
+      example: VTC6-002384
+      selector:
+        text:
+
+command:
+  name: Slot command
+  description: Start the full test, stop, or run a plain charge or discharge on one slot.
+  fields:
+    slot_number:
+      name: Slot number
+      description: The front-panel slot number, 1 to 8.
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 8
+          mode: box
+    action:
+      name: Action
+      required: true
+      selector:
+        select:
+          options:
+            - start
+            - stop
+            - charge
+            - discharge
+            - pause
+            - resume
+
+reassign:
+  name: Re-assign cell ID
+  description: >-
+    Move every logged cycle of a cell to a new label, e.g. after relabelling a
+    battery or fixing a mislabelled type. The type is taken from the new
+    label. If the new ID already has cycles, the moved cycles merge with them.
+    Every re-assignment is recorded in the reassignments table of bts_log.db.
+  fields:
+    new_id:
+      name: New ID
+      description: The new label, TYPE-NUMBER with a 6-digit number.
+      required: true
+      example: VTC6-002384
+      selector:
+        text:
+    old_serial:
+      name: Current ID
+      description: The cell's current label. Moves all of its cycles.
+      example: 20Q-000293
+      selector:
+        text:
+    run_no:
+      name: Run number
+      description: For a cell that was never scanned. Moves that run's whole test.
+      example: R20261112-150506-S2
+      selector:
+        text:
+    dry_run:
+      name: Dry run
+      description: Only report how many cycles would move and how many the new ID already has.
+      selector:
+        boolean:

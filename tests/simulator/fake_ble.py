@@ -14,7 +14,7 @@ clients fail:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 from custom_components.lion_lvrt.protocol import ble as proto
@@ -211,11 +211,8 @@ class FakeBleClient:
                     raise AttError(ATT_INVALID_ATTR_VALUE_LEN)
                 slot = unit.slots[unit.selected_slot]
                 if slot.config is not None:
-                    slot.config = proto.SlotConfig(
-                        **{
-                            **slot.config.__dict__,
-                            "serial": bytes(data).decode("utf-8", "replace"),
-                        }
+                    slot.config = replace(
+                        slot.config, serial=bytes(data).decode("utf-8", "replace")
                     )
 
             elif key == proto.CAL_CONTROL_UUID.lower():
