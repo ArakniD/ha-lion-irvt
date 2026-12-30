@@ -11,6 +11,8 @@ Assistant API call; the cards use hass.callApi, which carries the token.
   GET  summaries                    one row per scanned cell, with label figures
   POST labels                       draw a label sheet, returns its id
   GET  sheets/<id>                  that sheet, as a PDF
+  POST cells/scrap                  mark cells as thrown out
+  POST cells/restore                undo that
   POST packs/plan                   propose packs from cells, saving nothing
   GET  packs                        every pack built, with its cells
   POST packs                        save packs and mark their cells as used
@@ -134,6 +136,7 @@ class SlotView(_Base):
             "status": status,
             "profile": history.cell_profile(n),
             "code": history.codes.get(n, {}).get("code", ""),
+            "next_code": await self._job(store.next_code),
             "auto": history.auto.get(n, False),
             "now": time.time(),
             "entities": history.entity_map(n),
@@ -284,6 +287,26 @@ class _SheetBase(_Base):
         self.sheets = sheets
 
 
+_SERIALS = vol.All([cv.string], vol.Length(min=1, max=5000))
+
+
+class CellsScrapView(_Base):
+    """Both ways: the address says which."""
+
+    url = "/api/lion_lvrt/cells/{action:scrap|restore}"
+    name = "api:lion_lvrt:cells_scrap"
+
+    @RequestDataValidator(vol.Schema({vol.Required("serials"): _SERIALS}))
+    async def post(self, request: web.Request, data: dict, action: str) -> web.Response:
+        store = self.history.store
+        change = store.scrap_cells if action == "scrap" else store.restore_cells
+        try:
+            await self._job(change, data["serials"])
+        except ValueError as err:
+            return self.json_message(str(err), 400)
+        return self.json({})
+
+
 _SHIFT = vol.All(vol.Coerce(float), vol.Range(min=-20, max=20))
 #: How a label sheet is laid out, the same for every kind of label.
 _LAYOUT = {
@@ -372,7 +395,7 @@ class PackPlanView(_Base):
             {
                 **_SHAPE,
                 vol.Required("count"): _whole(MAX_PACKS),
-                vol.Required("serials"): vol.All([cv.string], vol.Length(min=1, max=5000)),
+                vol.Required("serials"): _SERIALS,
             }
         )
     )
@@ -567,6 +590,7 @@ async def async_register_api(hass: HomeAssistant, history: CycleHistory) -> None
         RunsView,
         PopulationView,
         SummariesView,
+        CellsScrapView,
         PackPlanView,
         PacksView,
         PackRenameView,

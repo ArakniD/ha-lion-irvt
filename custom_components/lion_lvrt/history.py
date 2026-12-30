@@ -9,6 +9,7 @@ It also owns the bench workflow the dashboard cards drive:
 
 * ``lion_lvrt.scan``    - bind a scanned cell to a slot, and set the slot up
                           or label the run already in progress
+* ``lion_lvrt.scan_next`` - the same with the next free number, for new cells
 * ``lion_lvrt.command`` - start / stop / charge / discharge one slot
 * the per-slot Auto start switch - scanning into an idle slot starts the test
 * ``/api/lion_lvrt/*``  - curves, comparison bands, the cell list and labels
@@ -56,6 +57,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.loader import async_get_custom_components
+from homeassistant.util import dt as dt_util
 
 from .const import (
     DOMAIN,
@@ -609,6 +611,10 @@ class CycleHistory:
             "running": status["busy"],
             "warnings": [],
         }
+        scrapped = await self.hass.async_add_executor_job(self.store.scrapped_at, code)
+        if scrapped:
+            when = dt_util.as_local(dt_util.utc_from_timestamp(scrapped))
+            result["warnings"].append(f"{code} was scrapped on {when:%d %b %Y}")
 
         await self.hass.async_add_executor_job(
             self.store.set_slot_code, slot, code, code, cell_type
@@ -648,13 +654,26 @@ class CycleHistory:
             result["config"] = cfg
             ok = await self._call("configure_slot", {"slot": slot - 1, **cfg}, result)
             result["action"] = "slot configured" if ok else "serial stored"
-            if ok and self.auto.get(slot):
+            if scrapped and self.auto.get(slot):
+                # Somebody threw this one out for a reason. Starting it takes a
+                # decision, not just a scan.
+                result["warnings"].append("not started by itself, press Start to test it")
+            elif ok and self.auto.get(slot):
                 started = await self.async_command(slot, "start", result)
                 if started:
                     result["action"] = "slot configured and test started"
 
         async_dispatcher_send(self.hass, SIGNAL_SLOT.format(slot))
         return result
+
+    async def async_scan_next(self, slot: int) -> dict:
+        """Enter the number after the last one entered, for a new cell."""
+        code = await self.hass.async_add_executor_job(self.store.take_next_code)
+        if not code:
+            raise ValueError(
+                "there is no number to go on from yet. Enter a cell as TYPE-NUMBER first"
+            )
+        return await self.async_scan(slot, code)
 
     def _slot_config(self, slot: int, cell_type: str, code: str) -> dict:
         """Default profile for the scanned cell type, always shipping at 30%."""
@@ -800,6 +819,7 @@ _SLOT_NUMBER = vol.All(vol.Coerce(int), vol.Range(min=1, max=SLOT_COUNT))
 SCAN_SCHEMA = vol.Schema(
     {vol.Required("slot_number"): _SLOT_NUMBER, vol.Required("code"): cv.string}
 )
+SCAN_NEXT_SCHEMA = vol.Schema({vol.Required("slot_number"): _SLOT_NUMBER})
 COMMAND_SCHEMA = vol.Schema(
     {
         vol.Required("slot_number"): _SLOT_NUMBER,
@@ -886,6 +906,12 @@ def _register_services(hass: HomeAssistant, history: CycleHistory) -> None:
         except ValueError as err:
             raise HomeAssistantError(str(err)) from err
 
+    async def scan_next(call: ServiceCall) -> ServiceResponse:
+        try:
+            return await history.async_scan_next(call.data["slot_number"])
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
+
     async def command(call: ServiceCall) -> None:
         await history.async_command(call.data["slot_number"], call.data["action"])
 
@@ -902,6 +928,10 @@ def _register_services(hass: HomeAssistant, history: CycleHistory) -> None:
 
     hass.services.async_register(
         DOMAIN, "scan", scan, schema=SCAN_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    hass.services.async_register(
+        DOMAIN, "scan_next", scan_next, schema=SCAN_NEXT_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )
     hass.services.async_register(DOMAIN, "command", command, schema=COMMAND_SCHEMA)

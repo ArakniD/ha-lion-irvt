@@ -147,6 +147,61 @@ async def test_auto_start_runs_the_test_on_the_scanned_slot(
     assert [s.index for s in unit.slots if s.state.is_active] == [3]
 
 
+async def test_next_gives_every_slot_its_own_number(hass, history, mock_entry) -> None:
+    coordinator = await _tester(hass, mock_entry, SimulatedUnit())
+
+    async def call(service: str, **data) -> dict:
+        return await hass.services.async_call(
+            DOMAIN, service, data, blocking=True, return_response=True
+        )
+
+    with pytest.raises(HomeAssistantError, match="no number to go on"):
+        await call("scan_next", slot_number=1)
+
+    await call("scan", slot_number=1, code="VTC5-020025")
+    given = await asyncio.gather(*(call("scan_next", slot_number=n) for n in (2, 3, 4)))
+    assert sorted(r["code"] for r in given) == [
+        "VTC5-020026", "VTC5-020027", "VTC5-020028",
+    ]
+    assert {r["code"] for r in given} == {
+        coordinator.assignments.data.code_for(n) for n in (1, 2, 3)
+    }
+
+
+async def test_a_scrapped_cell_is_not_started_by_a_scan(
+    hass, history, mock_entry, hass_client
+) -> None:
+    from tests.test_history_store import add_run
+
+    unit = SimulatedUnit()
+    await _tester(hass, mock_entry, unit)
+    add_run(history.store, "VTC5-000001", "discharge", 1000)
+    client = await hass_client()
+    api = "/api/lion_lvrt/cells/"
+    cell = {"serials": ["VTC5-000001"]}
+    assert (await client.post(api + "scrap", json=cell)).status == 200
+    assert (await client.post(api + "burn", json=cell)).status == 404
+    assert (
+        await client.post(api + "scrap", json={"serials": ["VTC5-000404"]})
+    ).status == 400
+
+    history.auto[1] = True
+
+    async def scan() -> dict:
+        return await hass.services.async_call(
+            DOMAIN, "scan", {"slot_number": 1, "code": "VTC5-000001"},
+            blocking=True, return_response=True,
+        )
+
+    response = await scan()
+    assert "was scrapped on" in response["warnings"][0]
+    assert not any(s.state.is_active for s in unit.slots)
+
+    assert (await client.post(api + "restore", json=cell)).status == 200
+    assert (await scan())["warnings"] == []
+    assert unit.slots[0].state.is_active
+
+
 async def test_a_command_without_a_tester_is_refused(hass, history) -> None:
     with pytest.raises(HomeAssistantError, match="not found"):
         await hass.services.async_call(

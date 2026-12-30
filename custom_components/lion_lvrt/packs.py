@@ -348,8 +348,8 @@ def describe(pack: Pack) -> dict:
 def plan_packs(rows: Sequence[dict], parallel: int, series: int, count: int) -> dict:
     """Propose packs from rows of ``BtsStore.cell_summaries``. Changes nothing.
 
-    Cells already in a pack, and cells with no measured capacity, are left out
-    and named. Raises ``ValueError`` when what is left will not do.
+    Cells already in a pack, scrapped cells, and cells with no measured capacity
+    are left out and named. Raises ``ValueError`` when what is left will not do.
     """
     if not (
         1 <= parallel <= MAX_PARALLEL
@@ -361,7 +361,8 @@ def plan_packs(rows: Sequence[dict], parallel: int, series: int, count: int) -> 
             f"and 1-{MAX_PACKS} can be built at once"
         )
     in_pack = [r for r in rows if r["pack"]]
-    free = [r for r in rows if not r["pack"]]
+    scrapped = [r for r in rows if r["scrapped"]]
+    free = [r for r in rows if not r["pack"] and not r["scrapped"]]
     unmeasured = [r for r in free if not r["mah"] or not r["mwh"]]
     usable = [r for r in free if r["mah"] and r["mwh"]]
 
@@ -376,6 +377,7 @@ def plan_packs(rows: Sequence[dict], parallel: int, series: int, count: int) -> 
             text
             for text, n in (
                 (f"{len(in_pack)} already in a pack", len(in_pack)),
+                (f"{len(scrapped)} scrapped", len(scrapped)),
                 (f"{len(unmeasured)} with no measured capacity", len(unmeasured)),
             )
             if n
@@ -405,6 +407,7 @@ def plan_packs(rows: Sequence[dict], parallel: int, series: int, count: int) -> 
         "packs": [describe(pack) for pack in packs],
         "unused": sorted(r["serial"] for r in usable if r["serial"] not in used),
         "in_pack": sorted(r["serial"] for r in in_pack),
+        "scrapped": sorted(r["serial"] for r in scrapped),
         "unmeasured": sorted(r["serial"] for r in unmeasured),
         "warnings": warnings,
     }

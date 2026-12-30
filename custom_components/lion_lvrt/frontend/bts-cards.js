@@ -17,7 +17,7 @@
  * the population as it runs.
  */
 
-const BTS_VERSION = "1.6.0";
+const BTS_VERSION = "1.7.0";
 const VENDOR = new URL("vendor/", import.meta.url).href;
 
 /* ---------------------------------------------------------------- loading */
@@ -121,6 +121,10 @@ function fmtDate(ts) {
   if (!ts) return "";
   const d = new Date(ts * 1000);
   return d.toLocaleString(undefined, { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+function fmtDay(ts) {
+  return new Date(ts * 1000).toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" });
 }
 
 /* Expected cycle length: capacity / current, with the population's median as
@@ -420,8 +424,14 @@ class BtsChart {
  * as the phone's built-in QR reader, and far better at a label wrapped round
  * a cell than anything that runs in a web page. Everywhere else, and if the
  * app does not offer it, the in-page camera scanner below is used.
+ *
+ * With `next`, the in-page scanner also offers that number, for a new cell.
+ * Choosing it resolves with NEXT_CODE rather than the number: the server gives
+ * the number out, so that two slots never get the same one.
  */
-async function scanCode(root, hass) {
+const NEXT_CODE = Symbol("next code");
+
+async function scanCode(root, hass, next = "") {
   const ext = hass && hass.auth && hass.auth.external;
   if (ext && ext.config && ext.config.hasBarCodeScanner && typeof ext.addCommandHandler === "function") {
     const r = await nativeScan(ext);
@@ -430,7 +440,7 @@ async function scanCode(root, hass) {
     // "alternative_options" (the user asked for another way) or an error:
     // fall through to the in-page scanner, which also has the text box.
   }
-  return browserScan(root);
+  return browserScan(root, next);
 }
 
 /* The companion app's native scanner, over the same external-bus messages
@@ -786,7 +796,7 @@ function unwrapByFinders(src, t, scale, k, out) {
  * decodeFromConstraints: in @zxing/library 0.21.x that path inverts every
  * frame it reads, so a normal black-on-white label is never found.
  */
-async function browserScan(root) {
+async function browserScan(root, next = "") {
   const [ZXing, ZXW] = await Promise.all([loadZXing(), loadZXingWasm()]);
   return new Promise((resolve) => {
     const wrap = document.createElement("div");
@@ -803,6 +813,7 @@ async function browserScan(root) {
           <button class="torch" hidden>Light</button>
           <button class="cancel">Cancel</button>
         </div>
+        ${next ? `<div class="bts-scan-row"><button class="next" style="flex:1">New cell: use next number, ${esc(next)}</button></div>` : ""}
       </div>`;
     root.appendChild(wrap);
     const video = wrap.querySelector("video");
@@ -955,6 +966,7 @@ async function browserScan(root) {
       resolve(text);
     };
     wrap.querySelector(".cancel").onclick = () => finish(null);
+    if (next) wrap.querySelector(".next").onclick = () => finish(NEXT_CODE);
     wrap.querySelector(".ok").onclick = () => finish(input.value.trim() || null);
     input.onkeydown = (e) => { if (e.key === "Enter") finish(input.value.trim() || null); };
 
@@ -1087,6 +1099,7 @@ const STYLE = `
   .serial { font-size: 11px; text-align: center; color: var(--primary-text-color); word-break: break-all;
             line-height: 1.2; min-height: 14px; font-weight: 600; }
   .serial.none { color: var(--secondary-text-color); font-weight: normal; }
+  .nextcode { font-size: 10px; text-align: center; color: var(--secondary-text-color); word-break: break-all; line-height: 1.2; }
   .tip { position: absolute; pointer-events: none; z-index: 3; background: var(--card-background-color, #fff);
          color: var(--primary-text-color); border: 1px solid var(--divider-color, #ddd); border-radius: 5px;
          padding: 6px 8px; font-size: 11px; line-height: 1.5; white-space: nowrap; box-shadow: 0 2px 6px rgba(0,0,0,.15); display: none; }
@@ -1302,28 +1315,42 @@ class BtsSlotCard extends BtsBase {
             <button class="btn" data-a="charge"><ha-icon icon="mdi:battery-arrow-up"></ha-icon>Charge</button>
             <button class="btn" data-a="discharge"><ha-icon icon="mdi:battery-arrow-down"></ha-icon>Discharge</button>
             <button class="btn" data-a="scan"><ha-icon icon="mdi:qrcode-scan"></ha-icon>Scan</button>
+            <button class="btn" data-a="next" disabled title="New cell: enter the number after the last one entered"><ha-icon icon="mdi:skip-next"></ha-icon>Next</button>
             <div class="serial none">no serial</div>
+            <div class="nextcode"></div>
           </div>
         </div>
       </ha-card>`;
     const $ = (q) => this.shadowRoot.querySelector(q);
     this._els = {
       chart: $(".chart"), legend: $(".legend"), meta: $(".meta"), toast: $(".toast"),
-      state: $(".state"), serial: $(".serial"),
+      state: $(".state"), serial: $(".serial"), next: $(".nextcode"),
       btn: Object.fromEntries([...this.shadowRoot.querySelectorAll(".btn")].map((b) => [b.dataset.a, b])),
     };
     this._tip = $(".tip");
     this._chart = new BtsChart(this._els.chart, this);
     for (const [a, b] of Object.entries(this._els.btn)) b.onclick = () => this._press(a, b);
     this._data = null;
+    this._listen();
     this._poll();
   }
 
   connectedCallback() {
-    if (this._els && !this._timer) this._poll();
+    if (!this._els) return;
+    this._listen();
+    if (!this._timer) this._poll();
+  }
+
+  /* A number entered in one slot changes what comes next in all of them. */
+  _listen() {
+    if (this._entered) return;
+    this._entered = (e) => { if (e.detail !== this) this._poll(); };
+    window.addEventListener("bts-code-entered", this._entered);
   }
 
   disconnectedCallback() {
+    window.removeEventListener("bts-code-entered", this._entered);
+    this._entered = null;
     clearTimeout(this._timer);
     this._timer = null;
   }
@@ -1385,6 +1412,8 @@ class BtsSlotCard extends BtsBase {
 
     this._els.serial.textContent = d.code || "no serial";
     this._els.serial.classList.toggle("none", !d.code);
+    this._els.next.textContent = d.next_code ? `next ${d.next_code}` : "";
+    b.next.toggleAttribute("disabled", !d.next_code);
 
     this._legend(this._els.legend, this._chart, this._chart.samples);
 
@@ -1424,19 +1453,23 @@ class BtsSlotCard extends BtsBase {
         if (!auto) throw new Error("The tester is not set up, so there is no auto start switch yet");
         await hass.callService("switch", "toggle", { entity_id: auto });
         this._toast(`Auto ${this._data && this._data.auto ? "off" : "on"}: ${this._data && this._data.auto ? "scanning only sets the slot up" : "scanning a cell into an idle slot starts the test"}`);
-      } else if (action === "scan") {
-        const text = await scanCode(this.shadowRoot, this._hass);
+      } else if (action === "scan" || action === "next") {
+        const text = action === "next" ? NEXT_CODE : await scanCode(this.shadowRoot, this._hass, this._data && this._data.next_code);
         if (!text) return;
+        const next = text === NEXT_CODE, now = this._data && this._data.code;
+        // One tap is easily a wrong one, and this would relabel the cell in there.
+        if (next && now && !confirm(`Slot ${slot} already holds ${now}. Give it a new number instead?`)) return;
         const res = await hass.callWS({
           type: "call_service",
           domain: "lion_lvrt",
-          service: "scan",
-          service_data: { slot_number: slot, code: text },
+          service: next ? "scan_next" : "scan",
+          service_data: { slot_number: slot, ...(next ? {} : { code: text }) },
           return_response: true,
         });
+        window.dispatchEvent(new CustomEvent("bts-code-entered", { detail: this }));
         const r = (res && res.response) || {};
         const warn = (r.warnings || []).join("; ");
-        this._toast(`${r.code || text}: ${r.action || "stored"}${warn ? " — " + warn : ""}`, !!warn && !r.action);
+        this._toast(`${r.code || (next ? "Next number" : text)}: ${r.action || "stored"}${warn ? " — " + warn : ""}`, !!warn && !r.action);
       } else {
         if (action === "stop" && this._data && this._data.status.busy && !confirm(`Stop slot ${slot}?`)) return;
         await hass.callService("lion_lvrt", "command", { slot_number: slot, action });
@@ -1555,7 +1588,7 @@ class BtsHistoryCard extends BtsBase {
     const unscanned = cells.filter((c) => !c.serial);
     const keyOf = (c) => (c.serial ? "serial:" + c.serial : "run:" + c.run_no);
     const opt = (c) => {
-      const extra = `${fmtNum(c.mah, 0)} mAh · ${fmtNum(c.current_a, 1)} A · ${fmtDate(c.started)}${c.count > 1 ? ` · ${c.count} runs` : ""}`;
+      const extra = `${fmtNum(c.mah, 0)} mAh · ${fmtNum(c.current_a, 1)} A · ${fmtDate(c.started)}${c.count > 1 ? ` · ${c.count} runs` : ""}${c.scrapped ? " · scrapped" : ""}`;
       return `<option value="${esc(keyOf(c))}">${esc(c.serial || c.run_no)} — ${extra}</option>`;
     };
     sel.innerHTML =
@@ -1699,9 +1732,9 @@ const CELL_COLUMNS = [
           (c.temp_note ? `. ${TEMP_NOTES[c.temp_note]}` : ""),
   },
   {
-    key: "pack", label: "Pack", cls: "pack", sort: (c) => (c.pack ? c.pack.serial : null),
-    show: (c) => (c.pack ? `${c.pack.serial}${c.pack.name ? ` ${c.pack.name}` : ""}` : ""),
-    title: (c) => (c.pack ? `Used in ${c.pack.serial} ${c.pack.name}` : "Free to use"),
+    key: "pack", label: "Status", cls: "pack", sort: (c) => (c.pack ? c.pack.serial : c.scrapped ? String(c.scrapped) : null),
+    show: (c) => (c.pack ? `${c.pack.serial}${c.pack.name ? ` ${c.pack.name}` : ""}` : c.scrapped ? `Scrapped ${fmtDay(c.scrapped)}` : ""),
+    title: (c) => (c.pack ? `Used in ${c.pack.serial} ${c.pack.name}` : c.scrapped ? "Thrown out. Its test record is kept." : "Free to use"),
   },
 ];
 
@@ -1734,7 +1767,7 @@ class BtsCellsCard extends BtsBase {
         <div class="hdr"><span class="grow">Tested cells</span><span class="pill count"></span></div>
         <div class="pick">
           <select class="type" aria-label="Cell type"><option value="">All types</option></select>
-          <select class="type use" aria-label="Pack"><option value="">All cells</option><option value="free">Not in a pack</option><option value="used">In a pack</option></select>
+          <select class="type use" aria-label="Status"><option value="">Kept cells</option><option value="free">Not in a pack</option><option value="used">In a pack</option><option value="scrapped">Scrapped</option></select>
           <span style="flex:1"></span>
           <button class="btn" data-a="reload"><ha-icon icon="mdi:refresh"></ha-icon>Reload</button>
         </div>
@@ -1749,6 +1782,7 @@ class BtsCellsCard extends BtsBase {
           <span class="sum"></span>
           <label title="Use a sheet that already has labels missing">First free label
             <input type="number" class="first" min="1" max="30" value="1"></label>
+          <button class="btn" data-a="scrap" disabled></button>
           <button class="btn go" data-a="print" disabled><ha-icon icon="mdi:printer"></ha-icon>Print labels</button>
         </div>
         <details><summary>Printer alignment</summary>
@@ -1775,10 +1809,18 @@ class BtsCellsCard extends BtsBase {
     const $ = (q) => this.shadowRoot.querySelector(q);
     this._els = {
       type: $("select.type"), use: $("select.use"), body: $("tbody"), all: $(".all"), count: $(".count"), sum: $(".sum"),
-      first: $(".first"), dx: $(".dx"), dy: $(".dy"), outline: $(".outline"), print: $('[data-a="print"]'), toast: $(".toast"),
+      first: $(".first"), dx: $(".dx"), dy: $(".dy"), outline: $(".outline"), print: $('[data-a="print"]'), scrap: $('[data-a="scrap"]'), toast: $(".toast"),
       packs: $(".count[type]"), par: $(".par"), ser: $(".ser"), pname: $(".pname"), need: $(".need"), match: $('[data-a="match"]'), plan: $(".plan"),
     };
-    this._els.type.onchange = this._els.use.onchange = () => this._render();
+    this._els.type.onchange = () => this._render();
+    this._els.use.onchange = () => {
+      // Scrapped cells are restored, the others scrapped: never tick both.
+      if ((this._els.use.value === "scrapped") !== this._inScrap) this._picked.clear();
+      this._inScrap = this._els.use.value === "scrapped";
+      this._render();
+    };
+    this._inScrap = false;
+    this._els.scrap.onclick = () => this._scrap();
     this._els.packs.oninput = this._els.par.oninput = this._els.ser.oninput = () => this._renderPicked();
     this._els.match.onclick = () => this._match();
     this._els.first.oninput = () => this._renderPicked();
@@ -1827,7 +1869,10 @@ class BtsCellsCard extends BtsBase {
   _shown() {
     const type = this._els.type.value, use = this._els.use.value;
     return this._sorted(
-      this._cells.filter((c) => (!type || c.cell_type === type) && (!use || !!c.pack === (use === "used")))
+      this._cells.filter((c) =>
+        (!type || c.cell_type === type) &&
+        !!c.scrapped === (use === "scrapped") &&
+        (use !== "free" || !c.pack) && (use !== "used" || !!c.pack))
     );
   }
 
@@ -1868,6 +1913,9 @@ class BtsCellsCard extends BtsBase {
     this._els.all.checked = here > 0 && here === shown.length;
     this._els.all.indeterminate = here > 0 && here < shown.length;
     this._els.print.toggleAttribute("disabled", !n);
+    this._els.scrap.toggleAttribute("disabled", !n);
+    this._els.scrap.innerHTML = this._inScrap
+      ? `<ha-icon icon="mdi:restore"></ha-icon>Restore` : `<ha-icon icon="mdi:recycle"></ha-icon>Scrap`;
     const sheets = Math.ceil((n + this._skip()) / this._perSheet);
     this._els.sum.innerHTML = n
       ? `<b>${n}</b> selected${here < n ? ` (${n - here} not shown)` : ""} · ${sheets} sheet${sheets === 1 ? "" : "s"}`
@@ -1880,10 +1928,11 @@ class BtsCellsCard extends BtsBase {
   _renderNeed() {
     const { count, parallel, series } = this._shape(), need = count * parallel * series;
     const picked = this._cells.filter((c) => this._picked.has(c.serial));
-    const free = picked.filter((c) => !c.pack && c.mah);
+    const free = picked.filter((c) => !c.pack && !c.scrapped && c.mah);
     const types = [...new Set(free.map((c) => c.cell_type))].sort();
-    const used = picked.filter((c) => c.pack).length, blank = picked.length - free.length - used;
-    const out = [used && `${used} already in a pack`, blank && `${blank} with no measured capacity`].filter(Boolean);
+    const used = picked.filter((c) => c.pack).length, gone = picked.filter((c) => c.scrapped).length;
+    const blank = picked.length - free.length - used - gone;
+    const out = [used && `${used} already in a pack`, gone && `${gone} scrapped`, blank && `${blank} with no measured capacity`].filter(Boolean);
     let text = `${count} × ${parallel}P${series}S takes ${need} cells. ${free.length} of the ${picked.length} selected can be used`;
     if (out.length) text += `; ${out.join(", ")}`;
     if (types.length > 1) text += `. Select one type: these are ${types.join(", ")}`;
@@ -1894,6 +1943,26 @@ class BtsCellsCard extends BtsBase {
       this._planKey = key;
       this._plan = null;
       this._els.plan.innerHTML = "";
+    }
+  }
+
+  async _scrap() {
+    const serials = [...this._picked].sort(), n = serials.length, btn = this._els.scrap;
+    const these = `${n} cell${n === 1 ? "" : "s"}`;
+    if (!this._inScrap) {
+      const list = serials.slice(0, 12).join(", ") + (n > 12 ? ` and ${n - 12} more` : "");
+      if (!confirm(`Scrap ${these}?\n\n${list}\n\nThey leave this list and cannot be used in packs. Their test records are kept, and you can restore them under Scrapped.`)) return;
+    }
+    btn.classList.add("busy");
+    try {
+      await this._hass.callApi("POST", `lion_lvrt/cells/${this._inScrap ? "restore" : "scrap"}`, { serials });
+      this._picked.clear();
+      await this._load();
+      this._toast(`${these} ${this._inScrap ? "restored" : "scrapped"}.`);
+    } catch (e) {
+      this._toast(`Nothing was changed: ${e.body?.message || e.message || e}`, true);
+    } finally {
+      btn.classList.remove("busy");
     }
   }
 

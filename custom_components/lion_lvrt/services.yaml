@@ -425,6 +425,24 @@ scan:
       selector:
         text:
 
+scan_next:
+  name: Enter next cell into slot
+  description: >-
+    For new cells. Binds the number after the last one entered to a slot, as
+    if its label had been scanned: after VTC5-020025 comes VTC5-020026.
+    Numbers that already belong to a cell are passed over. The response has
+    the code that was given out.
+  fields:
+    slot_number:
+      name: Slot number
+      description: The front-panel slot number, 1 to 8.
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 8
+          mode: box
+
 command:
   name: Slot command
   description: Start the full test, stop, or run a plain charge or discharge on one slot.

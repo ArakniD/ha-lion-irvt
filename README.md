@@ -35,7 +35,8 @@ abort-all button, and the four input-bus thresholds.
 
 Services: `configure_slot`, `set_serial`, `set_mode`, `resume_slot`,
 `calibration_command`, `get_result`, `sync_models`, `delete_model`,
-`assign_code`, `clear_code`, `get_cycles`, `scan`, `command`, `reassign`.
+`assign_code`, `clear_code`, `get_cycles`, `scan`, `scan_next`, `command`,
+`reassign`.
 
 And a permanent [cycle history](#cycle-history-dashboard-cards-and-labels) with
 four dashboard cards: a live chart and controls per slot, each cell's last
@@ -342,6 +343,23 @@ type - not scanned, and no model set on the slot - gets no band.
 Scanning a cell into an idle slot sets the slot up for that type. With the
 slot's **Auto start** switch on it also starts the test. The switch is off
 until you turn it on.
+
+**Next** is for new cells that have no label yet. It enters the number after the
+last one entered, on any slot: after `VTC5-020025` comes `VTC5-020026`. The card
+shows the number that is coming, and the one it was given once you press it.
+Numbers that already belong to a cell are passed over. To start another run of
+numbers, or another type, enter the first one with **Scan**; the same button is
+offered there too.
+
+### Scrapping cells
+
+Tick the cells you are sending for recycling and press **Scrap**. They leave the
+list and cannot be used in packs. Their test records stay, so they still count
+in the comparison of their type and their numbers are not given to other cells.
+To undo it, choose **Scrapped** at the top of the list, tick them and press
+**Restore**. A cell in a pack cannot be scrapped until the pack is taken apart.
+
+Scanning a scrapped cell gives a warning, and Auto start does not start it.
 
 ### Printing labels
 

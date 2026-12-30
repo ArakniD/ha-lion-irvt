@@ -111,6 +111,18 @@ CREATE TABLE IF NOT EXISTS pack_cells (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS pack_cells_in_use
     ON pack_cells(serial) WHERE released=0;
+
+-- Cells sent for recycling. Their runs stay, so a scrapped cell still counts in
+-- the comparison of its type and its number is not taken for a free one.
+CREATE TABLE IF NOT EXISTS scrapped_cells (
+    serial      TEXT PRIMARY KEY,
+    at          REAL NOT NULL              -- unix seconds
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL
+);
 """
 
 #: What a pack's serial number starts with. Read as a label it looks like a
@@ -447,11 +459,17 @@ class BtsStore:
             ids = [r["id"] for r in rows]
             old_type = rows[0]["cell_type"]
             if old_serial:
-                in_use = self._packs_by_cell()
-                if old_serial in in_use and new_serial in in_use:
+                pair = {old_serial, new_serial}
+                packed = pair & set(self._packs_by_cell())
+                if len(packed) == 2:
                     raise ValueError(
                         f"{old_serial} and {new_serial} are both in a pack, so they "
                         "cannot be the same cell"
+                    )
+                if packed and pair & set(self._scrapped()):
+                    raise ValueError(
+                        f"one of {old_serial} and {new_serial} is in a pack and the "
+                        "other is scrapped, so they cannot be the same cell"
                     )
             already = self._db.execute(
                 "SELECT COUNT(*) FROM runs WHERE serial=? AND id NOT IN (%s)"
@@ -480,6 +498,10 @@ class BtsStore:
                     "UPDATE pack_cells SET serial=? WHERE serial=?",
                     (new_serial, old_serial),
                 )
+                self._db.execute(
+                    "UPDATE OR REPLACE scrapped_cells SET serial=? WHERE serial=?",
+                    (new_serial, old_serial),
+                )
             self._db.execute(
                 "INSERT INTO reassignments (at, old_serial, new_serial, old_type, "
                 "new_type, run_ids, merged) VALUES (?,?,?,?,?,?,?)",
@@ -496,8 +518,57 @@ class BtsStore:
             "new_type": new_type,
         }
 
+    def next_code(self) -> str:
+        """The number after the last one entered, or "" with nothing to go on.
+
+        Numbers that already belong to a cell are passed over, so entering an
+        old cell again does not lead into the run of numbers after it.
+        """
+        with self._lock:
+            return self._next_code()
+
+    def take_next_code(self) -> str:
+        """:meth:`next_code`, and count it as entered, in one step: two slots
+        asking at once get two different numbers."""
+        with self._lock:
+            code = self._next_code()
+            if code:
+                self._remember_code(code)
+                self._db.commit()
+            return code
+
+    def _next_code(self) -> str:
+        """Caller holds the lock."""
+        row = self._db.execute(
+            "SELECT value FROM settings WHERE key='last_code'"
+        ).fetchone() or self._db.execute(
+            "SELECT serial FROM runs WHERE serial<>'' ORDER BY started DESC LIMIT 1"
+        ).fetchone()
+        try:
+            code, cell_type = parse_code(row[0]) if row else ("", "")
+        except ValueError:
+            return ""
+        number = code[len(cell_type) + 1 :]
+        if not cell_type or not number.isdecimal():
+            return ""
+        for n in range(int(number) + 1, 10 ** len(number)):
+            code = f"{cell_type}-{n:0{len(number)}d}"
+            if not self._db.execute(
+                "SELECT 1 FROM runs WHERE serial=:c UNION ALL "
+                "SELECT 1 FROM slot_codes WHERE code=:c UNION ALL "
+                "SELECT 1 FROM scrapped_cells WHERE serial=:c LIMIT 1",
+                {"c": code},
+            ).fetchone():
+                return code
+        return ""
+
+    def _remember_code(self, code: str) -> None:
+        """Caller holds the lock and commits."""
+        self._db.execute("INSERT OR REPLACE INTO settings VALUES ('last_code', ?)", (code,))
+
     def set_slot_code(self, slot: int, code: str, serial: str, cell_type: str) -> None:
         with self._lock:
+            self._remember_code(code)
             self._db.execute(
                 "INSERT OR REPLACE INTO slot_codes VALUES (?,?,?,?,?)",
                 (slot, code, serial, cell_type, time.time()),
@@ -513,6 +584,43 @@ class BtsStore:
         with self._lock:
             rows = self._db.execute("SELECT * FROM slot_codes").fetchall()
         return {r["slot"]: dict(r) for r in rows}
+
+    # --- scrapped cells -----------------------------------------------------
+
+    def _scrapped(self) -> dict[str, float]:
+        """When each scrapped cell was scrapped. Caller holds the lock."""
+        return dict(self._db.execute("SELECT serial, at FROM scrapped_cells").fetchall())
+
+    def scrapped_at(self, serial: str) -> float | None:
+        with self._lock:
+            return self._scrapped().get(serial)
+
+    def scrap_cells(self, serials: list[str]) -> None:
+        """Mark cells as thrown out. All or none."""
+        with self._lock:
+            in_use = self._packs_by_cell()
+            for serial in serials:
+                if serial in in_use:
+                    raise ValueError(
+                        f"{serial} is in {in_use[serial]['serial']}. Take the pack apart first"
+                    )
+                if not self._db.execute(
+                    "SELECT 1 FROM runs WHERE serial=? LIMIT 1", (serial,)
+                ).fetchone():
+                    raise ValueError(f"no logged cell {serial}")
+            now = time.time()
+            self._db.executemany(
+                "INSERT OR IGNORE INTO scrapped_cells VALUES (?,?)", [(s, now) for s in serials]
+            )
+            self._db.commit()
+
+    def restore_cells(self, serials: list[str]) -> None:
+        """Undo :meth:`scrap_cells`."""
+        with self._lock:
+            self._db.executemany(
+                "DELETE FROM scrapped_cells WHERE serial=?", [(s,) for s in serials]
+            )
+            self._db.commit()
 
     # --- packs --------------------------------------------------------------
 
@@ -549,6 +657,8 @@ class BtsStore:
                         raise ValueError(f"{serial} is used twice")
                     if cell["pack"]:
                         raise ValueError(f"{serial} is already in {cell['pack']['serial']}")
+                    if cell["scrapped"]:
+                        raise ValueError(f"{serial} has been scrapped")
                     if not cell["mah"] or not cell["mwh"]:
                         raise ValueError(f"{serial} has no measured capacity")
                     seen.add(serial)
@@ -653,10 +763,12 @@ class BtsStore:
                     (direction,),
                 ).fetchall()
             )
+            scrapped = self._scrapped()
         out = []
         for r in rows:
             d = dict(r)
             d["count"] = counts.get(d["serial"], 1)
+            d["scrapped"] = scrapped.get(d["serial"])
             out.append(d)
         return out
 
@@ -704,9 +816,9 @@ class BtsStore:
             "AND active_s>=60 ORDER BY started"
         ).fetchall():
             by_serial.setdefault(row["serial"], []).append(dict(row))
-        in_use = self._packs_by_cell()
+        in_use, scrapped = self._packs_by_cell(), self._scrapped()
         return [
-            {**self._summary(s, runs), "pack": in_use.get(s)}
+            {**self._summary(s, runs), "pack": in_use.get(s), "scrapped": scrapped.get(s)}
             for s, runs in by_serial.items()
         ]
 

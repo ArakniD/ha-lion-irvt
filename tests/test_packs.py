@@ -226,6 +226,81 @@ def test_a_relabelled_cell_stays_in_its_pack(store) -> None:
         store.reassign("VTC5-000900", "VTC5", old_serial=other)
 
 
+# --- scrapped cells ---------------------------------------------------------
+
+
+def test_a_scrapped_cell_keeps_its_record_but_not_its_place(store) -> None:
+    store.scrap_cells(["VTC5-000001", "VTC5-000002"])
+    cells = {c["serial"]: c for c in store.cell_summaries()}
+    assert cells["VTC5-000001"]["scrapped"] and cells["VTC5-000001"]["mah"]
+    assert store.population("VTC5", "discharge", 7.8)["n"] == 8
+
+    plan = plan_packs(list(cells.values()), 2, 3, 1)
+    assert plan["scrapped"] == ["VTC5-000001", "VTC5-000002"]
+    with pytest.raises(ValueError, match="2 scrapped"):
+        plan_packs(list(cells.values()), 2, 4, 1)
+    with pytest.raises(ValueError, match="scrapped"):
+        store.create_packs(1, 1, [{"name": "", "blocks": [["VTC5-000001"]]}])
+
+    store.restore_cells(["VTC5-000001"])
+    assert store.scrapped_at("VTC5-000001") is None
+    assert store.scrapped_at("VTC5-000002")
+
+
+def test_a_cell_in_a_pack_is_not_scrapped(store) -> None:
+    pack = use(store, "Drill")[0]
+    taken = pack["blocks"][0]["cells"][0]["serial"]
+    free = next(c["serial"] for c in store.cell_summaries() if not c["pack"])
+    with pytest.raises(ValueError, match="PACK-0001"):
+        store.scrap_cells([free, taken])
+    assert store.scrapped_at(free) is None  # all or none
+    with pytest.raises(ValueError, match="no logged cell"):
+        store.scrap_cells(["VTC5-999999"])
+
+    store.scrap_cells([free])
+    with pytest.raises(ValueError, match="scrapped"):
+        store.reassign(taken, "VTC5", old_serial=free)
+
+
+def test_scrapping_follows_a_relabelled_cell(store) -> None:
+    store.scrap_cells(["VTC5-000001"])
+    store.reassign("VTC5-000900", "VTC5", old_serial="VTC5-000001")
+    assert store.scrapped_at("VTC5-000900") and not store.scrapped_at("VTC5-000001")
+
+
+# --- the next number --------------------------------------------------------
+
+
+def test_the_next_number_follows_the_last_one_entered(store) -> None:
+    store.set_slot_code(1, "VTC5-020025", "VTC5-020025", "VTC5")
+    assert store.next_code() == store.next_code() == "VTC5-020026"
+    assert [store.take_next_code() for _ in range(3)] == [
+        "VTC5-020026", "VTC5-020027", "VTC5-020028",
+    ]
+    store.clear_slot_code(1)
+    store.set_slot_code(1, "20Q-000099", "20Q-000099", "20Q")
+    assert store.next_code() == "20Q-000100"
+
+
+def test_the_next_number_is_never_one_in_use(store) -> None:
+    """VTC5-000001 to 8 are logged."""
+    store.set_slot_code(1, "VTC5-000003", "VTC5-000003", "VTC5")
+    assert store.next_code() == "VTC5-000009"
+    store.set_slot_code(2, "VTC5-000009", "VTC5-000009", "VTC5")
+    assert store.next_code() == "VTC5-000010"
+
+
+def test_the_next_number_before_anything_was_entered(store, tmp_path) -> None:
+    assert store.next_code() == "VTC5-000009"  # after the last cell tested
+    empty = BtsStore(str(tmp_path / "empty.db"))
+    assert empty.next_code() == empty.take_next_code() == ""
+    empty.set_slot_code(1, "SPARE", "SPARE", "")
+    assert empty.next_code() == ""
+    empty.set_slot_code(1, "VTC5-999999", "VTC5-999999", "VTC5")
+    assert empty.next_code() == ""
+    empty.close()
+
+
 def test_types_are_not_mixed(store) -> None:
     add_run(store, "VTC6-000001", "discharge", 50_000)
     with pytest.raises(ValueError, match="VTC5, VTC6"):
