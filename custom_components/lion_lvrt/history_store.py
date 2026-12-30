@@ -1,7 +1,8 @@
 """SQLite store for every BTS charge/discharge cycle and its curve.
 
-No Home Assistant imports, and none from this package, so
-``tools/import_history.py`` and the tests can use it directly. One connection, guarded by a lock: callers in HA run it in the
+No Home Assistant imports, so ``tools/import_history.py`` and the tests can use
+it directly. The importer loads this file on its own, outside the package, which
+is why the one import from the package is made where it is used. One connection, guarded by a lock: callers in HA run it in the
 executor, and writes are a handful of small rows every few seconds.
 
 A cycle ("run") is one direction - charge or discharge - on one slot. It is
@@ -83,7 +84,38 @@ CREATE TABLE IF NOT EXISTS reassignments (
     run_ids     TEXT NOT NULL,     -- JSON list of run ids moved
     merged      INTEGER NOT NULL DEFAULT 0
 );
+
+-- Battery packs built from tested cells. A pack taken apart keeps its row, so
+-- its serial number, which is written on the pack, is never given out again.
+CREATE TABLE IF NOT EXISTS packs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    serial      TEXT NOT NULL UNIQUE,      -- PACK-0001
+    name        TEXT NOT NULL DEFAULT '',
+    cell_type   TEXT NOT NULL,
+    parallel    INTEGER NOT NULL,
+    series      INTEGER NOT NULL,
+    created     REAL NOT NULL,             -- unix seconds
+    disbanded   REAL                       -- NULL while the pack exists
+);
+
+-- Where each cell sits, with the capacity it was matched on.
+CREATE TABLE IF NOT EXISTS pack_cells (
+    pack_id     INTEGER NOT NULL,
+    block       INTEGER NOT NULL,          -- 1..series, 1 is the most negative
+    position    INTEGER NOT NULL,          -- 1..parallel, inside the block
+    serial      TEXT NOT NULL,
+    mah         REAL NOT NULL,
+    mwh         REAL NOT NULL,
+    released    INTEGER NOT NULL DEFAULT 0, -- 1 once the pack is taken apart
+    PRIMARY KEY (pack_id, block, position)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS pack_cells_in_use
+    ON pack_cells(serial) WHERE released=0;
 """
+
+#: What a pack's serial number starts with. Read as a label it looks like a
+#: cell's, so the parsers below refuse it.
+PACK_PREFIX = "PACK"
 
 #: Outcomes that mean the cell ran to its natural end, so its curve is a fair
 #: member of the comparison population. "phase" is the charge (or discharge)
@@ -155,6 +187,8 @@ def parse_code(text: str) -> tuple[str, str]:
     found = _LABEL.findall(code)
     if found:
         cell_type, number = found[-1]
+        if cell_type == PACK_PREFIX:
+            raise ValueError(f"{cell_type}-{number} is a pack, not a cell")
         return f"{cell_type}-{number}", cell_type
     cell_type = code.split("-", 1)[0] if "-" in code else ""
     return code, cell_type
@@ -173,6 +207,8 @@ def parse_label(text: str) -> tuple[str, str]:
             f"'{text}' is not a cell label. Expected TYPE-NUMBER, e.g. VTC6-002384"
         )
     cell_type, number = found[-1]
+    if cell_type == PACK_PREFIX:
+        raise ValueError(f"{cell_type}-{number} is a pack, not a cell")
     if len(number) not in (6, 8):
         raise ValueError(
             f"'{text}': the number should be 6 digits (e.g. {cell_type}-{number.zfill(6)[-6:]})"
@@ -410,6 +446,13 @@ class BtsStore:
                 raise ValueError(f"nothing is filed under {old_serial or run_no}")
             ids = [r["id"] for r in rows]
             old_type = rows[0]["cell_type"]
+            if old_serial:
+                in_use = self._packs_by_cell()
+                if old_serial in in_use and new_serial in in_use:
+                    raise ValueError(
+                        f"{old_serial} and {new_serial} are both in a pack, so they "
+                        "cannot be the same cell"
+                    )
             already = self._db.execute(
                 "SELECT COUNT(*) FROM runs WHERE serial=? AND id NOT IN (%s)"
                 % ",".join("?" * len(ids)),
@@ -432,6 +475,10 @@ class BtsStore:
                 self._db.execute(
                     "UPDATE slot_codes SET code=?, serial=?, cell_type=? WHERE code=?",
                     (new_serial, new_serial, new_type, old_serial),
+                )
+                self._db.execute(
+                    "UPDATE pack_cells SET serial=? WHERE serial=?",
+                    (new_serial, old_serial),
                 )
             self._db.execute(
                 "INSERT INTO reassignments (at, old_serial, new_serial, old_type, "
@@ -466,6 +513,118 @@ class BtsStore:
         with self._lock:
             rows = self._db.execute("SELECT * FROM slot_codes").fetchall()
         return {r["slot"]: dict(r) for r in rows}
+
+    # --- packs --------------------------------------------------------------
+
+    def _packs_by_cell(self) -> dict[str, dict]:
+        """The pack each cell in use is in. Caller holds the lock."""
+        return {
+            r["cell"]: {"serial": r["serial"], "name": r["name"]}
+            for r in self._db.execute(
+                "SELECT c.serial AS cell, p.serial, p.name FROM pack_cells c "
+                "JOIN packs p ON p.id=c.pack_id WHERE c.released=0"
+            )
+        }
+
+    def create_packs(self, parallel: int, series: int, packs: list[dict]) -> list[dict]:
+        """Save packs, number them, and mark their cells as used. All or none.
+
+        Each is ``{"name": str, "blocks": [[serial, ...], ...]}``. The
+        capacities are read from the log here, whatever the caller was shown.
+        """
+        now = time.time()
+        with self._lock:
+            cells = {row["serial"]: row for row in self._summaries()}
+            seen: set[str] = set()
+            for pack in packs:
+                blocks = pack["blocks"]
+                if len(blocks) != series or any(len(b) != parallel for b in blocks):
+                    raise ValueError(f"the cells given do not make a {parallel}P{series}S pack")
+                serials = [serial for block in blocks for serial in block]
+                for serial in serials:
+                    cell = cells.get(serial)
+                    if cell is None:
+                        raise ValueError(f"no logged cell {serial}")
+                    if serial in seen:
+                        raise ValueError(f"{serial} is used twice")
+                    if cell["pack"]:
+                        raise ValueError(f"{serial} is already in {cell['pack']['serial']}")
+                    if not cell["mah"] or not cell["mwh"]:
+                        raise ValueError(f"{serial} has no measured capacity")
+                    seen.add(serial)
+                if len({cells[s]["cell_type"] for s in serials}) != 1:
+                    raise ValueError("a pack takes one type of cell")
+            ids = []
+            try:
+                for pack in packs:
+                    pack_id = self._db.execute(
+                        "INSERT INTO packs (serial, name, cell_type, parallel, series, "
+                        "created) VALUES ('', ?, ?, ?, ?, ?)",
+                        (
+                            pack["name"].strip(),
+                            cells[pack["blocks"][0][0]]["cell_type"],
+                            parallel,
+                            series,
+                            now,
+                        ),
+                    ).lastrowid
+                    self._db.execute(
+                        "UPDATE packs SET serial=? WHERE id=?",
+                        (f"{PACK_PREFIX}-{pack_id:04d}", pack_id),
+                    )
+                    self._db.executemany(
+                        "INSERT INTO pack_cells (pack_id, block, position, serial, mah, "
+                        "mwh) VALUES (?,?,?,?,?,?)",
+                        [
+                            (pack_id, b, p, serial, cells[serial]["mah"], cells[serial]["mwh"])
+                            for b, block in enumerate(pack["blocks"], start=1)
+                            for p, serial in enumerate(block, start=1)
+                        ],
+                    )
+                    ids.append(pack_id)
+                self._db.commit()
+            except sqlite3.Error:
+                self._db.rollback()
+                raise
+        return [pack for pack in self.packs() if pack["id"] in ids][::-1]
+
+    def packs(self) -> list[dict]:
+        """Every pack ever built, newest first, with its figures and its cells."""
+        from .packs import Cell, describe  # noqa: PLC0415
+
+        with self._lock:
+            rows = [dict(r) for r in self._db.execute("SELECT * FROM packs ORDER BY id DESC")]
+            placed: dict[int, dict[int, list[Cell]]] = {}
+            for c in self._db.execute(
+                "SELECT * FROM pack_cells ORDER BY pack_id, block, position"
+            ):
+                placed.setdefault(c["pack_id"], {}).setdefault(c["block"], []).append(
+                    Cell(c["serial"], c["mah"], c["mwh"])
+                )
+        return [{**row, **describe(list(placed[row["id"]].values()))} for row in rows]
+
+    def rename_pack(self, serial: str, name: str) -> None:
+        with self._lock:
+            changed = self._db.execute(
+                "UPDATE packs SET name=? WHERE serial=?", (name.strip(), serial)
+            ).rowcount
+            self._db.commit()
+        if not changed:
+            raise ValueError(f"no pack {serial}")
+
+    def disband_pack(self, serial: str) -> None:
+        """Take a pack apart: its cells are free again, its number stays used."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT id, disbanded FROM packs WHERE serial=?", (serial,)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"no pack {serial}")
+            if row["disbanded"]:
+                raise ValueError(f"{serial} has already been taken apart")
+            self._db.execute("UPDATE packs SET disbanded=? WHERE id=?", (time.time(), row["id"]))
+            self._db.execute("UPDATE pack_cells SET released=1 WHERE pack_id=?", (row["id"],))
+            self._db.commit()
 
     # --- queries for the dashboard -----------------------------------------
 
@@ -535,13 +694,21 @@ class BtsStore:
         the figure is given with ``temp_note`` saying why it reads low.
         """
         with self._lock:
-            by_serial: dict[str, list[dict]] = {}
-            for row in self._db.execute(
-                "SELECT * FROM runs WHERE serial<>'' AND ended IS NOT NULL "
-                "AND active_s>=60 ORDER BY started"
-            ).fetchall():
-                by_serial.setdefault(row["serial"], []).append(dict(row))
-            return [self._summary(s, runs) for s, runs in by_serial.items()]
+            return self._summaries()
+
+    def _summaries(self) -> list[dict]:
+        """Caller holds the lock."""
+        by_serial: dict[str, list[dict]] = {}
+        for row in self._db.execute(
+            "SELECT * FROM runs WHERE serial<>'' AND ended IS NOT NULL "
+            "AND active_s>=60 ORDER BY started"
+        ).fetchall():
+            by_serial.setdefault(row["serial"], []).append(dict(row))
+        in_use = self._packs_by_cell()
+        return [
+            {**self._summary(s, runs), "pack": in_use.get(s)}
+            for s, runs in by_serial.items()
+        ]
 
     def _summary(self, serial: str, runs: list[dict]) -> dict:
         """Caller holds the lock. ``runs`` is oldest first and not empty."""

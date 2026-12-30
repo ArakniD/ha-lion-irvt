@@ -38,9 +38,10 @@ Services: `configure_slot`, `set_serial`, `set_mode`, `resume_slot`,
 `assign_code`, `clear_code`, `get_cycles`, `scan`, `command`, `reassign`.
 
 And a permanent [cycle history](#cycle-history-dashboard-cards-and-labels) with
-three dashboard cards: a live chart and controls per slot, each cell's last
-discharge against others of its type, and a list of tested cells to print
-barcode labels from.
+four dashboard cards: a live chart and controls per slot, each cell's last
+discharge against others of its type, a list of tested cells to print barcode
+labels and [build battery packs](#building-battery-packs) from, and the packs
+built.
 
 **Front-panel runs show up too.** The tester can also be driven from its own
 rotary encoder and display. A charge or discharge started there reports the
@@ -326,7 +327,10 @@ slot: 1                          # front-panel number, 1-8
 type: custom:bts-history-card    # one cell's last discharge
 ```
 ```yaml
-type: custom:bts-cells-card      # every tested cell, and label printing
+type: custom:bts-cells-card      # every tested cell, label printing, pack builder
+```
+```yaml
+type: custom:bts-packs-card      # the packs built, and their pick lists
 ```
 
 **The shaded band compares like with like.** It is the spread of finished
@@ -356,6 +360,46 @@ alignment**.
 
 The recharge to storage level after a test is never used for ΔT, because it
 starts on a cell still hot from the discharge.
+
+### Building battery packs
+
+On the cells card, tick the cells you are willing to use, set how many packs you
+want and their shape (2 packs of 2 P 5 S), and press **Match cells**. Select more
+cells than you need and the best of them are chosen. Nothing is saved until you
+press **Use in packs**. That gives each pack a serial number, such as
+`PACK-0001`, to write on it, marks its cells as used, and offers a pick list to
+print: which cell goes in which parallel block, and the same cells in order of
+serial number to pull them from the box. `S1` is always the most negative block.
+
+**Print pack labels** makes one label for every cell of the packs, on the same
+sheets as the plain ones: where the cell goes (`S3 P2`, third block from the
+negative end, second cell in it), the pack's number and name, and the cell's
+own figures, serial number and QR code. The QR code is still the cell's own, so
+it scans as before. Each pack also gets a label for its outside. They come out
+in the order of assembly, pack by pack from the negative end. To print them
+again later, use **Labels** on the packs card.
+
+| Figure | |
+|---|---|
+| Usable capacity, energy | what the weakest block allows. The blocks are in series, so the pack is empty when the first one is |
+| Balance | the weakest block as a share of the strongest |
+| Lost to imbalance | energy the stronger blocks hold that can never be used |
+
+How cells are chosen: the best balance in the worst of the packs comes first.
+Among choices within 0.2 % of that, the one with the most capacity in the
+smallest pack, which uses strong cells before weak ones and keeps packs built
+together alike. With 1 P there is nothing to mix, so each pack is made of
+similar cells and the packs can differ from each other.
+
+* A pack takes one type of cell, and only cells with a measured capacity. Cells
+  already in a pack are left out.
+* Matching uses capacity only. It knows nothing of internal resistance or
+  self-discharge.
+* You are warned when the cells were measured at different currents, because
+  their capacities do not compare.
+* A pack keeps the capacities it was matched on, even if a cell is tested again.
+* **Take apart**, on the packs card, frees the cells. The pack's number is never
+  given out again.
 
 ### Moving from the separate `bts_log` integration
 
@@ -503,6 +547,8 @@ custom_components/lion_lvrt/
   history_store.py  its database, no Home Assistant imports
   history_api.py    what the cards read, and the cards' own files
   labels.py         label sheets as PDF, no Home Assistant imports
+  packs.py          matching cells into packs, no Home Assistant imports
+  pack_sheet.py     pick lists as PDF, no Home Assistant imports
   frontend/         the cards, and the libraries they use
   sensor.py  binary_sensor.py  select.py  button.py  number.py  switch.py
   config_flow.py  services.py  const.py
@@ -511,6 +557,7 @@ tests/
   test_protocol.py  test_registers.py  test_transport.py
   test_device.py    test_homeassistant.py  test_models.py
   test_cycles.py    test_history.py  test_history_store.py  test_labels.py
+  test_packs.py
 tools/
   import_history.py one-off: fill bts_log.db from the recorder
 ```

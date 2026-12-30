@@ -19,6 +19,10 @@ Each label is laid out sideways, to be read with it stood upright::
     | +------+ |
     +----------+
 
+A cell that is going into a pack gets the same sheet with more on it: the pack,
+and the block it sits in, counted from the most negative one. The QR code is
+still the cell's own serial, so the label scans like any other.
+
 NO HOME ASSISTANT HERE
 ----------------------
 Like the cycle detection, this imports nothing from Home Assistant. reportlab
@@ -78,8 +82,38 @@ class CellLabel:
     temp_rise_low: bool = False
 
 
+@dataclass(frozen=True)
+class PackCellLabel:
+    """One cell of a pack: its own figures, and where it goes."""
+
+    cell: CellLabel
+    pack_serial: str
+    pack_name: str
+    #: 1 is the most negative block of the pack.
+    block: int
+    series: int
+    #: Which of the cells in parallel, and how many there are.
+    position: int
+    parallel: int
+
+
+@dataclass(frozen=True)
+class PackLabel:
+    """The label for the outside of a pack."""
+
+    serial: str
+    name: str
+    parallel: int
+    series: int
+    cells: int
+    cell_type: str
+    usable_mah: float
+    usable_mwh: float
+    balance_pct: float
+
+
 def render_labels(
-    cells: Sequence[CellLabel],
+    cells: Sequence[CellLabel | PackCellLabel | PackLabel],
     *,
     skip: int = 0,
     dx_mm: float = 0.0,
@@ -110,24 +144,30 @@ def render_labels(
         row, col = divmod(position, COLS)
         x = LEFT_MARGIN + col * PITCH_X + dx_mm * MM
         y = PAGE_H - TOP_MARGIN - row * PITCH_Y - LABEL_H - dy_mm * MM
-        _draw_label(c, cell, x, y, outline)
+        c.saveState()
+        # Rotate so the label reads upright: the reader's frame is LABEL_H wide
+        # by LABEL_W tall, with its bottom at the right-hand end of the label.
+        c.translate(x + LABEL_W, y)
+        c.rotate(90)
+        if outline:
+            c.setLineWidth(0.25)
+            c.setStrokeGray(0.75)
+            c.roundRect(0, 0, LABEL_H, LABEL_W, 2 * MM)
+        c.setFillGray(0)
+        if isinstance(cell, CellLabel):
+            _draw_cell(c, cell)
+        elif isinstance(cell, PackCellLabel):
+            _draw_pack_cell(c, cell)
+        else:
+            _draw_pack(c, cell)
+        c.restoreState()
     c.save()
     return buffer.getvalue()
 
 
-def _draw_label(c, cell: CellLabel, x: float, y: float, outline: bool) -> None:
-    c.saveState()
-    # Rotate so the label reads upright: the reader's frame is LABEL_H wide by
-    # LABEL_W tall, with its bottom at the right-hand end of the label.
-    c.translate(x + LABEL_W, y)
-    c.rotate(90)
+def _draw_cell(c, cell: CellLabel) -> None:
     w, h = LABEL_H, LABEL_W
     inner = w - 2 * PAD
-
-    if outline:
-        c.setLineWidth(0.25)
-        c.setStrokeGray(0.75)
-        c.roundRect(0, 0, w, h, 2 * MM)
 
     # Bottom: the QR code, centred in a square as wide as the label.
     qr_y = PAD + QR_END_INSET
@@ -137,16 +177,11 @@ def _draw_label(c, cell: CellLabel, x: float, y: float, outline: bool) -> None:
 
     # Above it: the serial, type on one line and number on the next. A code
     # in some other form goes on the number line whole.
-    try:
-        code, cell_type = parse_label(cell.code)
-        type_line, number_line = f"{cell_type}-", code[len(cell_type) + 1 :]
-    except ValueError:
-        type_line, number_line = "", cell.code
+    type_line, number_line = _serial_lines(cell.code)
     size = min(
         _fit(c, number_line, "Helvetica-Bold", SERIAL_FONT_SIZE, inner),
         _fit(c, type_line, "Helvetica-Bold", SERIAL_FONT_SIZE, inner),
     )
-    c.setFillGray(0)
     c.setFont("Helvetica-Bold", size)
     y_number = qr_y + inner + 2 * MM
     y_type = y_number + size * 1.1
@@ -163,22 +198,145 @@ def _draw_label(c, cell: CellLabel, x: float, y: float, outline: bool) -> None:
     lines = (
         ([(_figure(cell.mah, 0, "mAh"), "Helvetica-Bold")], CAPACITY_FONT_SIZE),
         ([(_figure(cell.mwh, 0, "mWh"), "Helvetica")], FIGURE_FONT_SIZE),
-        (
-            # The standard Helvetica has no delta; the Symbol font does.
-            [
-                ("\N{GREEK CAPITAL LETTER DELTA}", "Symbol"),
-                (
-                    f"T {_figure(cell.temp_rise_c, 1, '°C', cell.temp_rise_low)}",
-                    "Helvetica",
-                ),
-            ],
-            FIGURE_FONT_SIZE,
-        ),
+        (_rise(cell), FIGURE_FONT_SIZE),
     )
     for i, (parts, size) in enumerate(lines):
         _draw_right(c, parts, size, w - PAD, h - PAD - i * pitch - pitch * 0.75, inner)
 
-    c.restoreState()
+
+def _serial_lines(code: str) -> tuple[str, str]:
+    """The type on one line and the number on the next. A code in some other
+    form has no type and goes on the second line whole."""
+    try:
+        code, cell_type = parse_label(code)
+    except ValueError:
+        return "", code
+    return f"{cell_type}-", code[len(cell_type) + 1 :]
+
+
+# --- labels for packs ---------------------------------------------------------
+
+#: One line of text: its runs, each with a font, and the size it is wanted at.
+_Line = tuple[list[tuple[str, str]], float]
+
+
+def _line(text: str, size: float, bold: bool = False) -> _Line:
+    return [(text, "Helvetica-Bold" if bold else "Helvetica")], size
+
+
+def _draw_pack_cell(c, label: PackCellLabel) -> None:
+    cell = label.cell
+    place = f"S{label.block}"
+    if label.parallel > 1:
+        place += f" P{label.position}"
+    type_line, number_line = _serial_lines(cell.code)
+    _draw_stack(
+        c,
+        cell.code,
+        [
+            [
+                _line(place, 16, bold=True),
+                _line(f"block {label.block} of {label.series} from \N{MINUS SIGN}", 7),
+            ],
+            [_line(label.pack_serial, 11, bold=True), *_name_lines(c, label.pack_name)],
+            [
+                _line(_figure(cell.mah, 0, "mAh"), 11, bold=True),
+                _line(_figure(cell.mwh, 0, "mWh"), 9),
+                (_rise(cell), 9),
+            ],
+            [
+                line
+                for line in (_line(type_line, 12, bold=True), _line(number_line, 12, bold=True))
+                if line[0][0][0]
+            ],
+        ],
+    )
+
+
+def _draw_pack(c, pack: PackLabel) -> None:
+    _draw_stack(
+        c,
+        pack.serial,
+        [
+            [_line(pack.serial, 13, bold=True), *_name_lines(c, pack.name)],
+            [
+                _line(f"{pack.parallel}P{pack.series}S", 13, bold=True),
+                _line(f"{pack.cells} x {pack.cell_type}", 9),
+            ],
+            [
+                _line(f"{pack.usable_mah / 1000:.2f} Ah", 12, bold=True),
+                _line(f"{pack.usable_mwh / 1000:.1f} Wh", 11),
+                _line(f"{pack.balance_pct:.1f} % balanced", 7.5),
+            ],
+        ],
+    )
+
+
+def _draw_stack(c, code: str, sections: list[list[_Line]]) -> None:
+    """A QR code at the bottom, and above it blocks of centred text with a rule
+    between them. The text shrinks together if there is too much of it."""
+    inner = LABEL_H - 2 * PAD
+    qr = inner * QR_SCALE
+    qr_y = PAD + QR_END_INSET
+    _draw_qr(c, code, (LABEL_H - qr) / 2, qr_y, qr)
+
+    leading, gap = 1.12, 5.0
+    bottom = qr_y + qr + 2 * MM
+    space = LABEL_W - PAD - bottom
+    rules = gap * (len(sections) - 1)
+    wanted = sum(size for lines in sections for _, size in lines) * leading
+    scale = min(1.0, (space - rules) / wanted)
+    # What is left over opens up the rules, rather than leaving a hole.
+    if len(sections) > 1:
+        gap += (space - rules - wanted * scale) / (len(sections) - 1)
+
+    y = LABEL_W - PAD
+    for number, lines in enumerate(sections):
+        if number:
+            c.setLineWidth(0.4)
+            c.setStrokeGray(0.5)
+            c.line(PAD, y - gap / 2, LABEL_H - PAD, y - gap / 2)
+            y -= gap
+        for parts, size in lines:
+            size *= scale
+            y -= size * leading
+            fitted = _fit_parts(c, parts, size, inner)
+            x = (LABEL_H - _width(c, parts, fitted)) / 2
+            _draw_parts(c, parts, fitted, x, y + size * 0.27)
+
+
+def _name_lines(c, name: str) -> list[_Line]:
+    """A pack's name on one or two lines, cut short if it needs more."""
+    font, size, width = "Helvetica", 9.0, LABEL_H - 2 * PAD
+
+    def fits(text: str) -> bool:
+        return c.stringWidth(text, font, size) <= width
+
+    lines: list[str] = []
+    rest = name.strip()
+    while rest and len(lines) < 2:
+        end = len(rest)
+        while not fits(rest[:end]):
+            end -= 1
+        if end < len(rest):
+            # Break at a space if there is one to break at.
+            end = rest.rfind(" ", 0, end + 1) if " " in rest[: end + 1] else end
+        lines.append(rest[:end].rstrip())
+        rest = rest[end:].lstrip()
+    if rest:
+        last = lines[-1]
+        while last and not fits(last + "..."):
+            last = last[:-1]
+        lines[-1] = last.rstrip(" ,;:-") + "..."
+    return [_line(text, size) for text in lines]
+
+
+def _rise(cell: CellLabel) -> list[tuple[str, str]]:
+    # The standard Helvetica has no delta; the Symbol font does.
+    return [
+        ("\N{GREEK CAPITAL LETTER DELTA}", "Symbol"),
+        (f"T {_figure(cell.temp_rise_c, 1, '°C', cell.temp_rise_low)}", "Helvetica"),
+    ]
 
 
 def _figure(value: float | None, digits: int, unit: str, low: bool = False) -> str:
@@ -194,13 +352,21 @@ def _draw_right(
     c, parts: list[tuple[str, str]], size: float, right: float, y: float, width: float
 ) -> None:
     """Draw runs of text in several fonts as one right-aligned line."""
+    size = _fit_parts(c, parts, size, width)
+    _draw_parts(c, parts, size, right - _width(c, parts, size), y)
 
-    def line_width(at: float) -> float:
-        return sum(c.stringWidth(text, font, at) for text, font in parts)
 
-    while line_width(size) > width and size > 5:
+def _width(c, parts: list[tuple[str, str]], size: float) -> float:
+    return sum(c.stringWidth(text, font, size) for text, font in parts)
+
+
+def _fit_parts(c, parts: list[tuple[str, str]], size: float, width: float) -> float:
+    while _width(c, parts, size) > width and size > 5:
         size -= 0.25
-    x = right - line_width(size)
+    return size
+
+
+def _draw_parts(c, parts: list[tuple[str, str]], size: float, x: float, y: float) -> None:
     for text, font in parts:
         c.setFont(font, size)
         c.drawString(x, y, text)

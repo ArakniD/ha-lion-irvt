@@ -583,9 +583,13 @@ class CycleHistory:
         if mwh:
             upd["mwh"] = mwh
         if not run["serial"] and data.get("code"):
-            code, cell_type = parse_code(data["code"])
-            upd["serial"] = code
-            upd["cell_type"] = cell_type or run["cell_type"]
+            try:
+                code, cell_type = parse_code(data["code"])
+            except ValueError:
+                code = ""  # a pack's label, or nothing but separators
+            if code:
+                upd["serial"] = code
+                upd["cell_type"] = cell_type or run["cell_type"]
         await self.hass.async_add_executor_job(
             lambda: self.store.update_run(run["id"], **upd)
         )

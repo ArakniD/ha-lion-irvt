@@ -10,7 +10,15 @@ Assistant API call; the cards use hass.callApi, which carries the token.
   GET  population?type=&direction=&current=&exclude=   min/median/max envelope
   GET  summaries                    one row per scanned cell, with label figures
   POST labels                       draw a label sheet, returns its id
-  GET  labels/<id>                  that sheet, as a PDF
+  GET  sheets/<id>                  that sheet, as a PDF
+  POST packs/plan                   propose packs from cells, saving nothing
+  GET  packs                        every pack built, with its cells
+  POST packs                        save packs and mark their cells as used
+  POST packs/<serial>/rename        change a pack's name
+  POST packs/<serial>/disband       take a pack apart, which frees its cells
+  POST pick_lists                   draw pick lists, returns a sheet id
+  POST pack_labels                  draw the labels of packs' cells, and of the
+                                    packs themselves, returns a sheet id
 
 A browser tab cannot send the token, so the card opens a sheet through a
 signed path. That is why one request draws the sheet and another fetches it: a
@@ -34,8 +42,16 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.loader import async_get_integration
 
 from .const import DOMAIN
-from .history_store import parse_code
-from .labels import LABELS_PER_SHEET, CellLabel, render_labels
+from .history_store import BtsStore, parse_code
+from .labels import (
+    LABELS_PER_SHEET,
+    CellLabel,
+    PackCellLabel,
+    PackLabel,
+    render_labels,
+)
+from .pack_sheet import render_pick_lists
+from .packs import MAX_PACKS, MAX_PARALLEL, MAX_SERIES, plan_packs
 
 if TYPE_CHECKING:
     from .history import CycleHistory
@@ -190,8 +206,8 @@ class RunView(_Base):
         elif q.get("serial"):
             try:
                 serial, _ = parse_code(q["serial"])
-            except ValueError:
-                return self.json_message("empty serial", 400)
+            except ValueError as err:
+                return self.json_message(str(err), 400)
             run = await self._job(
                 store.last_run_for_serial, serial, q.get("direction", "discharge")
             )
@@ -245,16 +261,44 @@ class SummariesView(_Base):
         return self.json({"cells": rows, "labels_per_sheet": LABELS_PER_SHEET})
 
 
-_SHIFT = vol.All(vol.Coerce(float), vol.Range(min=-20, max=20))
+class Sheets:
+    """PDFs waiting for a browser tab to fetch them: name and contents by id."""
+
+    def __init__(self) -> None:
+        self._sheets: dict[str, tuple[str, bytes]] = {}
+
+    def add(self, filename: str, pdf: bytes) -> str:
+        sheet = secrets.token_hex(8)
+        self._sheets[sheet] = (filename, pdf)
+        while len(self._sheets) > _SHEETS_MAX:
+            self._sheets.pop(next(iter(self._sheets)))
+        return sheet
+
+    def get(self, sheet: str) -> tuple[str, bytes] | None:
+        return self._sheets.get(sheet)
 
 
-class LabelsView(_Base):
-    url = "/api/lion_lvrt/labels"
-    name = "api:lion_lvrt:labels"
-
-    def __init__(self, history: CycleHistory, sheets: dict[str, bytes]) -> None:
+class _SheetBase(_Base):
+    def __init__(self, history: CycleHistory, sheets: Sheets) -> None:
         super().__init__(history)
         self.sheets = sheets
+
+
+_SHIFT = vol.All(vol.Coerce(float), vol.Range(min=-20, max=20))
+#: How a label sheet is laid out, the same for every kind of label.
+_LAYOUT = {
+    vol.Optional("skip", default=0): vol.All(
+        vol.Coerce(int), vol.Range(min=0, max=LABELS_PER_SHEET - 1)
+    ),
+    vol.Optional("dx_mm", default=0.0): _SHIFT,
+    vol.Optional("dy_mm", default=0.0): _SHIFT,
+    vol.Optional("outline", default=False): cv.boolean,
+}
+
+
+class LabelsView(_SheetBase):
+    url = "/api/lion_lvrt/labels"
+    name = "api:lion_lvrt:labels"
 
     @RequestDataValidator(
         vol.Schema(
@@ -262,12 +306,7 @@ class LabelsView(_Base):
                 vol.Required("serials"): vol.All(
                     [cv.string], vol.Length(min=1, max=20 * LABELS_PER_SHEET)
                 ),
-                vol.Optional("skip", default=0): vol.All(
-                    vol.Coerce(int), vol.Range(min=0, max=LABELS_PER_SHEET - 1)
-                ),
-                vol.Optional("dx_mm", default=0.0): _SHIFT,
-                vol.Optional("dy_mm", default=0.0): _SHIFT,
-                vol.Optional("outline", default=False): cv.boolean,
+                **_LAYOUT,
             }
         )
     )
@@ -292,38 +331,251 @@ class LabelsView(_Base):
             for serial in serials
         ]
         pdf = await self._job(lambda: render_labels(labels, **data))
-        sheet = secrets.token_hex(8)
-        self.sheets[sheet] = pdf
-        while len(self.sheets) > _SHEETS_MAX:
-            self.sheets.pop(next(iter(self.sheets)))
-        return self.json({"id": sheet, "labels": len(labels)})
-
-
-class LabelSheetView(_Base):
-    url = "/api/lion_lvrt/labels/{sheet}"
-    name = "api:lion_lvrt:label_sheet"
-
-    def __init__(self, history: CycleHistory, sheets: dict[str, bytes]) -> None:
-        super().__init__(history)
-        self.sheets = sheets
-
-    async def get(self, request: web.Request, sheet: str) -> web.Response:
-        pdf = self.sheets.get(sheet)
-        if pdf is None:
-            return self.json_message("that sheet is gone, print it again", 404)
-        return web.Response(
-            body=pdf,
-            content_type="application/pdf",
-            headers={"Content-Disposition": 'inline; filename="cell-labels.pdf"'},
+        return self.json(
+            {"id": self.sheets.add("cell-labels.pdf", pdf), "labels": len(labels)}
         )
 
 
+class SheetView(_SheetBase):
+    url = "/api/lion_lvrt/sheets/{sheet}"
+    name = "api:lion_lvrt:sheet"
+
+    async def get(self, request: web.Request, sheet: str) -> web.Response:
+        found = self.sheets.get(sheet)
+        if found is None:
+            return self.json_message("that sheet is gone, print it again", 404)
+        filename, pdf = found
+        return web.Response(
+            body=pdf,
+            content_type="application/pdf",
+            headers={"Content-Disposition": f'inline; filename="{filename}"'},
+        )
+
+
+def _whole(top: int):
+    return vol.All(vol.Coerce(int), vol.Range(min=1, max=top))
+
+
+_SHAPE = {
+    vol.Required("parallel"): _whole(MAX_PARALLEL),
+    vol.Required("series"): _whole(MAX_SERIES),
+}
+_PACK_NAME = vol.All(cv.string, vol.Length(max=60))
+
+
+class PackPlanView(_Base):
+    url = "/api/lion_lvrt/packs/plan"
+    name = "api:lion_lvrt:pack_plan"
+
+    @RequestDataValidator(
+        vol.Schema(
+            {
+                **_SHAPE,
+                vol.Required("count"): _whole(MAX_PACKS),
+                vol.Required("serials"): vol.All([cv.string], vol.Length(min=1, max=5000)),
+            }
+        )
+    )
+    async def post(self, request: web.Request, data: dict) -> web.Response:
+        wanted = set(data["serials"])
+
+        def plan() -> dict:
+            rows = [r for r in self.history.store.cell_summaries() if r["serial"] in wanted]
+            return plan_packs(rows, data["parallel"], data["series"], data["count"])
+
+        try:
+            return self.json(await self._job(plan))
+        except ValueError as err:
+            return self.json_message(str(err), 400)
+
+
+class PacksView(_Base):
+    url = "/api/lion_lvrt/packs"
+    name = "api:lion_lvrt:packs"
+
+    async def get(self, request: web.Request) -> web.Response:
+        return self.json({"packs": await self._job(self.history.store.packs)})
+
+    @RequestDataValidator(
+        vol.Schema(
+            {
+                **_SHAPE,
+                vol.Required("packs"): vol.All(
+                    [
+                        {
+                            vol.Optional("name", default=""): _PACK_NAME,
+                            vol.Required("blocks"): [[cv.string]],
+                        }
+                    ],
+                    vol.Length(min=1, max=MAX_PACKS),
+                ),
+            }
+        )
+    )
+    async def post(self, request: web.Request, data: dict) -> web.Response:
+        try:
+            packs = await self._job(
+                self.history.store.create_packs,
+                data["parallel"],
+                data["series"],
+                data["packs"],
+            )
+        except ValueError as err:
+            return self.json_message(str(err), 400)
+        return self.json({"packs": packs})
+
+
+class PackRenameView(_Base):
+    url = "/api/lion_lvrt/packs/{serial}/rename"
+    name = "api:lion_lvrt:pack_rename"
+
+    @RequestDataValidator(vol.Schema({vol.Required("name"): _PACK_NAME}))
+    async def post(self, request: web.Request, data: dict, serial: str) -> web.Response:
+        try:
+            await self._job(self.history.store.rename_pack, serial, data["name"])
+        except ValueError as err:
+            return self.json_message(str(err), 400)
+        return self.json({})
+
+
+class PackDisbandView(_Base):
+    url = "/api/lion_lvrt/packs/{serial}/disband"
+    name = "api:lion_lvrt:pack_disband"
+
+    async def post(self, request: web.Request, serial: str) -> web.Response:
+        try:
+            await self._job(self.history.store.disband_pack, serial)
+        except ValueError as err:
+            return self.json_message(str(err), 400)
+        return self.json({})
+
+
+class PickListsView(_SheetBase):
+    url = "/api/lion_lvrt/pick_lists"
+    name = "api:lion_lvrt:pick_lists"
+
+    @RequestDataValidator(
+        vol.Schema(
+            {vol.Required("packs"): vol.All([cv.string], vol.Length(min=1, max=MAX_PACKS))}
+        )
+    )
+    async def post(self, request: web.Request, data: dict) -> web.Response:
+        def draw() -> bytes:
+            found = {p["serial"]: p for p in self.history.store.packs()}
+            missing = [s for s in data["packs"] if s not in found]
+            if missing:
+                raise ValueError(f"no pack {', '.join(missing[:5])}")
+            return render_pick_lists([found[s] for s in data["packs"]])
+
+        try:
+            pdf = await self._job(draw)
+        except ValueError as err:
+            return self.json_message(str(err), 400)
+        return self.json({"id": self.sheets.add("pack-pick-list.pdf", pdf)})
+
+
+class PackLabelsView(_SheetBase):
+    url = "/api/lion_lvrt/pack_labels"
+    name = "api:lion_lvrt:pack_labels"
+
+    @RequestDataValidator(
+        vol.Schema(
+            {
+                vol.Required("packs"): vol.All(
+                    [cv.string], vol.Length(min=1, max=MAX_PACKS)
+                ),
+                #: Start each pack with a label for its outside.
+                vol.Optional("pack_label", default=True): cv.boolean,
+                **_LAYOUT,
+            }
+        )
+    )
+    async def post(self, request: web.Request, data: dict) -> web.Response:
+        wanted, outside = data.pop("packs"), data.pop("pack_label")
+
+        def draw() -> tuple[bytes, int]:
+            labels = pack_labels(self.history.store, wanted, outside=outside)
+            return render_labels(labels, **data), len(labels)
+
+        try:
+            pdf, count = await self._job(draw)
+        except ValueError as err:
+            return self.json_message(str(err), 400)
+        return self.json({"id": self.sheets.add("pack-labels.pdf", pdf), "labels": count})
+
+
+def pack_labels(
+    store: BtsStore, serials: list[str], *, outside: bool
+) -> list[PackCellLabel | PackLabel]:
+    """The labels of some packs, in the order the cells are assembled: pack by
+    pack, from the most negative block up.
+
+    The capacities are those the pack was matched on, as on its pick list. The
+    temperature rise is the cell's latest, which the pack does not keep.
+    """
+    packs = {p["serial"]: p for p in store.packs()}
+    cells = {row["serial"]: row for row in store.cell_summaries()}
+    labels: list[PackCellLabel | PackLabel] = []
+    for serial in serials:
+        pack = packs.get(serial)
+        if pack is None:
+            raise ValueError(f"no pack {serial}")
+        if pack["disbanded"]:
+            raise ValueError(f"{serial} has been taken apart, so its cells have no place in it")
+        if outside:
+            labels.append(
+                PackLabel(
+                    serial=serial,
+                    name=pack["name"],
+                    parallel=pack["parallel"],
+                    series=pack["series"],
+                    cells=pack["cells"],
+                    cell_type=pack["cell_type"],
+                    usable_mah=pack["usable_mah"],
+                    usable_mwh=pack["usable_mwh"],
+                    balance_pct=pack["balance_pct"],
+                )
+            )
+        for block in pack["blocks"]:
+            for cell in block["cells"]:
+                row = cells.get(cell["serial"], {})
+                labels.append(
+                    PackCellLabel(
+                        cell=CellLabel(
+                            code=cell["serial"],
+                            mah=cell["mah"],
+                            mwh=cell["mwh"],
+                            temp_rise_c=row.get("temp_rise_c"),
+                            temp_rise_low=bool(row.get("temp_note")),
+                        ),
+                        pack_serial=serial,
+                        pack_name=pack["name"],
+                        block=block["block"],
+                        series=pack["series"],
+                        position=cell["position"],
+                        parallel=pack["parallel"],
+                    )
+                )
+    return labels
+
+
 async def async_register_api(hass: HomeAssistant, history: CycleHistory) -> None:
-    for view in (SlotView, CellsView, RunView, RunsView, PopulationView, SummariesView):
+    for view in (
+        SlotView,
+        CellsView,
+        RunView,
+        RunsView,
+        PopulationView,
+        SummariesView,
+        PackPlanView,
+        PacksView,
+        PackRenameView,
+        PackDisbandView,
+    ):
         hass.http.register_view(view(history))
-    sheets: dict[str, bytes] = {}
-    hass.http.register_view(LabelsView(history, sheets))
-    hass.http.register_view(LabelSheetView(history, sheets))
+    sheets = Sheets()
+    for view in (LabelsView, PickListsView, PackLabelsView, SheetView):
+        hass.http.register_view(view(history, sheets))
 
     # The cards load with the frontend, so no dashboard resource has to be
     # added by hand. The version in the address gets a new release past the

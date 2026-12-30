@@ -2,7 +2,8 @@
  *
  *   custom:bts-slot-card     one slot: live chart | Stop Start Auto Charge Discharge Scan
  *   custom:bts-history-card  pick a cell (dropdown or scan) and chart its last discharge
- *   custom:bts-cells-card    every tested cell, sortable; tick some and print their labels
+ *   custom:bts-cells-card    every tested cell, sortable; tick some to print labels or build packs
+ *   custom:bts-packs-card    the packs built, where their cells go, and printed pick lists
  *
  * Served and loaded by the lion_lvrt integration; no dashboard resource is needed.
  * Data comes from its /api/lion_lvrt/* endpoints. Charts are uPlot, barcode/QR
@@ -16,7 +17,7 @@
  * the population as it runs.
  */
 
-const BTS_VERSION = "1.5.0";
+const BTS_VERSION = "1.6.0";
 const VENDOR = new URL("vendor/", import.meta.url).href;
 
 /* ---------------------------------------------------------------- loading */
@@ -1114,8 +1115,26 @@ const STYLE = `
   .print input[type="number"] { width: 58px; height: 32px; border-radius: 5px; border: 1px solid var(--divider-color, #ccc); padding: 0 6px;
                  font-size: 14px; background: var(--card-background-color, #fff); color: var(--primary-text-color); }
   .print .btn { height: 40px; width: 150px; flex-direction: row; gap: 6px; }
-  .print .btn.go { background: var(--teal, #03807C); color: #fff; }
-  .print .btn.go ha-icon { color: #fff; }
+  .btn.go { background: var(--teal, #03807C); color: #fff; }
+  .btn.go ha-icon { color: #fff; }
+  .cells tr.used td { color: var(--secondary-text-color); }
+  .cells td.pack { max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
+  .build { border-top: 1px solid var(--divider-color, #ddd); margin-top: 12px; }
+  .build input[type="text"], .packs input[type="text"] { height: 32px; border-radius: 5px; border: 1px solid var(--divider-color, #ccc); padding: 0 8px;
+                 font-size: 14px; background: var(--card-background-color, #fff); color: var(--primary-text-color); width: 170px; box-sizing: border-box; }
+  .pk { border: 1px solid var(--divider-color, #ddd); border-radius: 5px; padding: 8px 10px; margin-top: 10px; color: var(--primary-text-color); }
+  .pk-t { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+  .pk-t b { font-size: 16px; }
+  .pk .wrap { overflow-x: auto; }
+  .pk td { vertical-align: top; }
+  .pk th.n { text-align: right; }
+  .pk td.s { font-weight: bold; }
+  .pk .c { display: inline-block; white-space: nowrap; margin-right: 14px; font-variant-numeric: tabular-nums; }
+  .pk .c i { font-style: normal; color: var(--secondary-text-color); }
+  .pk-b { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .pk-b .btn { height: 36px; width: auto; padding: 0 12px; flex-direction: row; gap: 6px; }
+  .pk-b .btn ha-icon { --mdc-icon-size: 18px; }
+  .warn { color: var(--error-color, #db4437); font-size: 13px; margin-top: 8px; }
   .toast a { color: var(--teal, #03807C); font-weight: bold; }
   .pick .btn { height: 40px; width: 90px; flex-direction: row; gap: 6px; }
   .pick .btn.wide { width: 130px; }
@@ -1161,6 +1180,14 @@ const STYLE = `
 `;
 
 /* ---------------------------------------------------------------- base */
+
+const PRINT_FULL_SIZE = " and print it at 100 %, not “fit to page”.";
+
+/* A label position typed as "first free label", as the number of labels to skip. */
+function labelSkip(input) {
+  const top = Number(input.max) || 30;
+  return Math.min(top, Math.max(1, Math.round(Number(input.value)) || 1)) - 1;
+}
 
 class BtsBase extends HTMLElement {
   constructor() {
@@ -1216,6 +1243,29 @@ class BtsBase extends HTMLElement {
       b.onclick = () => { chart.toggle(s.key); b.classList.toggle("off"); };
       el.appendChild(b);
     });
+  }
+
+  /* A PDF needs the user's token, which a new tab cannot send: open it through
+   * a signed address. The link stays in the message, for a browser that blocks
+   * the tab from opening itself. */
+  async _openSheet(id, label, after = "") {
+    const signed = await this._hass.callWS({ type: "auth/sign_path", path: `/api/lion_lvrt/sheets/${id}`, expires: 600 });
+    const url = this._hass.hassUrl ? this._hass.hassUrl(signed.path) : signed.path;
+    this._els.toast.classList.remove("err");
+    this._els.toast.innerHTML = `<a target="_blank" rel="noopener" href="${esc(url)}">${esc(label)}</a>${after}`;
+    this._els.toast.querySelector("a").click();
+  }
+
+  /* Labels for the cells of built packs, with the pack and the place in it, and
+   * one for the outside of each pack. `layout` is where on the sheet they go. */
+  async _packLabels(serials, layout) {
+    const sheet = await this._hass.callApi("POST", "lion_lvrt/pack_labels", { packs: serials, ...layout });
+    await this._openSheet(sheet.id, `Open the sheet (${sheet.labels} labels)`, PRINT_FULL_SIZE);
+  }
+
+  async _pickLists(serials) {
+    const sheet = await this._hass.callApi("POST", "lion_lvrt/pick_lists", { packs: serials });
+    await this._openSheet(sheet.id, serials.length === 1 ? `Open the pick list of ${serials[0]}` : `Open the pick lists of ${serials.length} packs`);
   }
 
   getCardSize() { return 6; }
@@ -1600,6 +1650,29 @@ class BtsHistoryCard extends BtsBase {
   getCardSize() { return 9; }
 }
 
+/* ---------------------------------------------------------------- packs */
+
+const ah = (mah) => `${fmtNum(mah / 1000, 2)} Ah`;
+const wh = (mwh) => `${fmtNum(mwh / 1000, 1)} Wh`;
+
+/* What a pack holds and which cell goes where, for a proposed or a built one. */
+function packBody(p) {
+  const stat = (k, v, d) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div><div class="d">${d}</div></div>`;
+  const lost = p.total_mwh - p.usable_mwh;
+  return `<div class="stats">
+      ${stat("Usable capacity", ah(p.usable_mah), `of ${ah(p.total_mah)} in the average block`)}
+      ${stat("Usable energy", wh(p.usable_mwh), `of ${wh(p.total_mwh)} in all cells`)}
+      ${stat("Balance", `${fmtNum(p.balance_pct, 1)} %`, "weakest block ÷ strongest")}
+      ${stat("Lost to imbalance", wh(lost), `${fmtNum((lost / p.total_mwh) * 100, 1)} % of the energy`)}
+    </div>
+    <div class="wrap"><table>
+      <thead><tr><th title="S1 is the most negative block of the pack">Block, S1 = −</th><th>Cells in parallel (mAh)</th><th class="n">Block mAh</th><th class="n">Over weakest</th></tr></thead>
+      <tbody>${p.blocks.map((b) => `<tr><td class="s">S${b.block}</td>` +
+        `<td>${b.cells.map((c) => `<span class="c">${esc(c.serial)} <i>${fmtNum(c.mah, 0)}</i></span>`).join("")}</td>` +
+        `<td class="n">${fmtNum(b.mah, 0)}</td><td class="n">+${fmtNum(b.over_mah, 0)}</td></tr>`).join("")}
+      </tbody></table></div>`;
+}
+
 /* ---------------------------------------------------------------- cells card */
 
 /* Why a cell's temperature rise carries an asterisk, here and on its label. */
@@ -1624,6 +1697,11 @@ const CELL_COLUMNS = [
       c.temp_rise_c == null ? "No charge logged before the discharge"
         : `${fmtNum(c.temp_start_c, 1)} °C at the start, ${fmtNum(c.temp_peak_c, 1)} °C peak, over a ${fmtNum(c.charge_mah, 0)} mAh charge` +
           (c.temp_note ? `. ${TEMP_NOTES[c.temp_note]}` : ""),
+  },
+  {
+    key: "pack", label: "Pack", cls: "pack", sort: (c) => (c.pack ? c.pack.serial : null),
+    show: (c) => (c.pack ? `${c.pack.serial}${c.pack.name ? ` ${c.pack.name}` : ""}` : ""),
+    title: (c) => (c.pack ? `Used in ${c.pack.serial} ${c.pack.name}` : "Free to use"),
   },
 ];
 
@@ -1656,6 +1734,7 @@ class BtsCellsCard extends BtsBase {
         <div class="hdr"><span class="grow">Tested cells</span><span class="pill count"></span></div>
         <div class="pick">
           <select class="type" aria-label="Cell type"><option value="">All types</option></select>
+          <select class="type use" aria-label="Pack"><option value="">All cells</option><option value="free">Not in a pack</option><option value="used">In a pack</option></select>
           <span style="flex:1"></span>
           <button class="btn" data-a="reload"><ha-icon icon="mdi:refresh"></ha-icon>Reload</button>
         </div>
@@ -1680,13 +1759,28 @@ class BtsCellsCard extends BtsBase {
           </div>
         </details>
         <div class="toast"></div>
+        <div class="build">
+          <div class="print">
+            <b>Build packs</b>
+            <label><input type="number" class="count" min="1" max="50" value="1"> packs of</label>
+            <label><input type="number" class="par" min="1" max="50" value="2"> P</label>
+            <label><input type="number" class="ser" min="1" max="100" value="5"> S</label>
+            <label>Name <input type="text" class="pname" maxlength="50" placeholder="optional"></label>
+            <button class="btn go" data-a="match"><ha-icon icon="mdi:battery-sync"></ha-icon>Match cells</button>
+          </div>
+          <div class="muted need" style="font-size:12px;margin-top:6px"></div>
+          <div class="plan"></div>
+        </div>
       </ha-card>`;
     const $ = (q) => this.shadowRoot.querySelector(q);
     this._els = {
-      type: $("select.type"), body: $("tbody"), all: $(".all"), count: $(".count"), sum: $(".sum"),
+      type: $("select.type"), use: $("select.use"), body: $("tbody"), all: $(".all"), count: $(".count"), sum: $(".sum"),
       first: $(".first"), dx: $(".dx"), dy: $(".dy"), outline: $(".outline"), print: $('[data-a="print"]'), toast: $(".toast"),
+      packs: $(".count[type]"), par: $(".par"), ser: $(".ser"), pname: $(".pname"), need: $(".need"), match: $('[data-a="match"]'), plan: $(".plan"),
     };
-    this._els.type.onchange = () => this._render();
+    this._els.type.onchange = this._els.use.onchange = () => this._render();
+    this._els.packs.oninput = this._els.par.oninput = this._els.ser.oninput = () => this._renderPicked();
+    this._els.match.onclick = () => this._match();
     this._els.first.oninput = () => this._renderPicked();
     this._els.all.onchange = () => {
       for (const c of this._shown()) this._picked[this._els.all.checked ? "add" : "delete"](c.serial);
@@ -1731,11 +1825,18 @@ class BtsCellsCard extends BtsBase {
 
   /* The cells of the chosen type, in the chosen order. No value sorts last either way. */
   _shown() {
-    const { key, desc } = this._sort, type = this._els.type.value;
-    return this._cells
-      .filter((c) => !type || c.cell_type === type)
+    const type = this._els.type.value, use = this._els.use.value;
+    return this._sorted(
+      this._cells.filter((c) => (!type || c.cell_type === type) && (!use || !!c.pack === (use === "used")))
+    );
+  }
+
+  _sorted(cells) {
+    const { key, desc } = this._sort;
+    const value = CELL_COLUMNS.find((c) => c.key === key).sort || ((c) => c[key]);
+    return cells
       .sort((a, b) => {
-        const x = a[key], y = b[key];
+        const x = value(a), y = value(b);
         if (x == null || y == null) return (x == null) - (y == null) || (a.serial < b.serial ? -1 : 1);
         const d = typeof x === "string" ? x.localeCompare(y) : x - y;
         return (desc ? -d : d) || (a.serial < b.serial ? -1 : 1);
@@ -1751,10 +1852,10 @@ class BtsCellsCard extends BtsBase {
     this._els.body.innerHTML = rows.length
       ? rows.map((c) => {
           const on = this._picked.has(c.serial);
-          return `<tr data-s="${esc(c.serial)}" class="${on ? "sel" : ""}">` +
+          return `<tr data-s="${esc(c.serial)}" class="${on ? "sel" : ""}${c.pack ? " used" : ""}">` +
             `<td class="tick"><input type="checkbox" aria-label="${esc(c.serial)}" ${on ? "checked" : ""}></td>` +
             CELL_COLUMNS.map((col) =>
-              `<td class="${col.num ? "n" : ""}"${col.title ? ` title="${esc(col.title(c))}"` : ""}>${esc(col.show ? col.show(c) : c[col.key])}</td>`
+              `<td class="${col.cls || (col.num ? "n" : "")}"${col.title ? ` title="${esc(col.title(c))}"` : ""}>${esc(col.show ? col.show(c) : c[col.key])}</td>`
             ).join("") + `</tr>`;
         }).join("")
       : `<tr><td colspan="${CELL_COLUMNS.length + 1}" class="muted">No scanned cells logged yet.</td></tr>`;
@@ -1770,34 +1871,119 @@ class BtsCellsCard extends BtsBase {
     const sheets = Math.ceil((n + this._skip()) / this._perSheet);
     this._els.sum.innerHTML = n
       ? `<b>${n}</b> selected${here < n ? ` (${n - here} not shown)` : ""} · ${sheets} sheet${sheets === 1 ? "" : "s"}`
-      : `<span class="muted">Tick the cells to label</span>`;
+      : `<span class="muted">Tick the cells to label or to build packs from</span>`;
+    this._renderNeed();
+  }
+
+  /* How many cells the packs take and how many there are. A proposal made from
+   * another selection or shape no longer holds, so it goes. */
+  _renderNeed() {
+    const { count, parallel, series } = this._shape(), need = count * parallel * series;
+    const picked = this._cells.filter((c) => this._picked.has(c.serial));
+    const free = picked.filter((c) => !c.pack && c.mah);
+    const types = [...new Set(free.map((c) => c.cell_type))].sort();
+    const used = picked.filter((c) => c.pack).length, blank = picked.length - free.length - used;
+    const out = [used && `${used} already in a pack`, blank && `${blank} with no measured capacity`].filter(Boolean);
+    let text = `${count} × ${parallel}P${series}S takes ${need} cells. ${free.length} of the ${picked.length} selected can be used`;
+    if (out.length) text += `; ${out.join(", ")}`;
+    if (types.length > 1) text += `. Select one type: these are ${types.join(", ")}`;
+    this._els.need.textContent = text + ".";
+    this._els.match.toggleAttribute("disabled", free.length < need || types.length !== 1);
+    const key = JSON.stringify([count, parallel, series, [...this._picked].sort()]);
+    if (key !== this._planKey) {
+      this._planKey = key;
+      this._plan = null;
+      this._els.plan.innerHTML = "";
+    }
+  }
+
+  _shape() {
+    const whole = (el) => Math.min(Number(el.max), Math.max(1, Math.round(Number(el.value)) || 1));
+    return { count: whole(this._els.packs), parallel: whole(this._els.par), series: whole(this._els.ser) };
+  }
+
+  async _match() {
+    const btn = this._els.match, key = this._planKey;
+    btn.classList.add("busy");
+    btn.setAttribute("disabled", "");
+    this._els.plan.innerHTML = `<div class="muted" style="margin-top:8px">Matching…</div>`;
+    try {
+      const plan = await this._hass.callApi("POST", "lion_lvrt/packs/plan", { ...this._shape(), serials: [...this._picked] });
+      if (key !== this._planKey) return; // the selection moved on meanwhile
+      this._plan = plan;
+      const n = plan.packs.length, base = this._els.pname.value.trim();
+      this._els.plan.innerHTML =
+        plan.warnings.map((w) => `<div class="warn">${esc(w)}</div>`).join("") +
+        plan.packs.map((p, i) => `<div class="pk">
+            <div class="pk-t"><b>${n > 1 ? `Pack ${i + 1} of ${n}` : "Proposed pack"}</b><span>${plan.parallel}P${plan.series}S · ${p.cells} × ${esc(plan.cell_type)}</span>
+              <label>Name <input type="text" maxlength="60" value="${esc(base && n > 1 ? `${base} ${i + 1}` : base)}" placeholder="optional"></label></div>
+            ${packBody(p)}</div>`).join("") +
+        (plan.unused.length ? `<div class="muted" style="font-size:12px;margin-top:8px">Left over: ${plan.unused.map(esc).join(", ")}</div>` : "") +
+        `<div class="pk-b"><button class="btn go" data-a="use"><ha-icon icon="mdi:check"></ha-icon>Use in ${n > 1 ? `${n} packs` : "pack"}</button></div>`;
+      this._els.plan.querySelector('[data-a="use"]').onclick = (e) => this._use(e.currentTarget);
+    } catch (e) {
+      if (key === this._planKey) this._els.plan.innerHTML = `<div class="warn">${esc(e.body?.message || e.message || e)}</div>`;
+    } finally {
+      btn.classList.remove("busy");
+      btn.removeAttribute("disabled");
+      this._renderNeed();
+    }
+  }
+
+  async _use(btn) {
+    const plan = this._plan;
+    if (!plan) return;
+    const names = [...this._els.plan.querySelectorAll(".pk input")].map((i) => i.value);
+    btn.classList.add("busy");
+    btn.setAttribute("disabled", "");
+    try {
+      const d = await this._hass.callApi("POST", "lion_lvrt/packs", {
+        parallel: plan.parallel,
+        series: plan.series,
+        packs: plan.packs.map((p, i) => ({ name: names[i], blocks: p.blocks.map((b) => b.cells.map((c) => c.serial)) })),
+      });
+      for (const p of d.packs) for (const b of p.blocks) for (const c of b.cells) this._picked.delete(c.serial);
+      this._els.pname.value = "";
+      await this._load();
+      this._els.plan.innerHTML = `<div class="pk"><div class="pk-t"><b>Saved</b></div>` +
+        d.packs.map((p) => `<div style="margin-top:6px">Write <b>${esc(p.serial)}</b> on ${p.name ? `“${esc(p.name)}”` : "the pack"} · ${ah(p.usable_mah)}, ${wh(p.usable_mwh)}, ${fmtNum(p.balance_pct, 1)} % balanced</div>`).join("") +
+        `<div class="pk-b">
+          <button class="btn go" data-a="lists"><ha-icon icon="mdi:format-list-checks"></ha-icon>Print pick list${d.packs.length > 1 ? "s" : ""}</button>
+          <button class="btn go" data-a="labels"><ha-icon icon="mdi:printer"></ha-icon>Print pack labels</button></div>
+        <div class="muted" style="font-size:12px;margin-top:6px">One label per cell with its pack and place, and one for the outside of each pack. They start at the first free label set above.</div></div>`;
+      const serials = d.packs.map((p) => p.serial);
+      const print = (what, job) => job.catch((e) => this._toast(`Could not make the ${what}: ${e.body?.message || e.message || e}`, true));
+      this._els.plan.querySelector('[data-a="lists"]').onclick = () => print("pick list", this._pickLists(serials));
+      this._els.plan.querySelector('[data-a="labels"]').onclick = () => print("sheet", this._packLabels(serials, this._layout()));
+      window.dispatchEvent(new CustomEvent("bts-packs-changed"));
+    } catch (e) {
+      btn.classList.remove("busy");
+      btn.removeAttribute("disabled");
+      this._els.plan.querySelector(".pk-b").insertAdjacentHTML("afterend", `<div class="warn">Nothing was saved: ${esc(e.body?.message || e.message || e)}</div>`);
+    }
   }
 
   _skip() {
-    const first = Math.round(Number(this._els.first.value)) || 1;
-    return Math.min(this._perSheet, Math.max(1, first)) - 1;
+    return labelSkip(this._els.first);
+  }
+
+  /* Where the labels go on the sheet. The printer's offset is remembered. */
+  _layout() {
+    const offset = { dx_mm: Number(this._els.dx.value) || 0, dy_mm: Number(this._els.dy.value) || 0 };
+    try { localStorage.setItem(PRINT_KEY, JSON.stringify(offset)); } catch (e) { /* private window */ }
+    return { skip: this._skip(), outline: this._els.outline.checked, ...offset };
   }
 
   async _print() {
     const btn = this._els.print;
-    const offset = { dx_mm: Number(this._els.dx.value) || 0, dy_mm: Number(this._els.dy.value) || 0 };
-    try { localStorage.setItem(PRINT_KEY, JSON.stringify(offset)); } catch (e) { /* private window */ }
-    // In the order of the table, whichever type is being shown.
-    const type = this._els.type.value;
-    this._els.type.value = "";
-    const serials = this._shown().map((c) => c.serial).filter((s) => this._picked.has(s));
-    this._els.type.value = type;
+    // In the order of the table, shown or not.
+    const serials = this._sorted(this._cells.filter((c) => this._picked.has(c.serial))).map((c) => c.serial);
     btn.classList.add("busy");
     try {
       const sheet = await this._hass.callApi("POST", "lion_lvrt/labels", {
-        serials, skip: this._skip(), outline: this._els.outline.checked, ...offset,
+        serials, ...this._layout(),
       });
-      const signed = await this._hass.callWS({ type: "auth/sign_path", path: `/api/lion_lvrt/labels/${sheet.id}`, expires: 600 });
-      const url = this._hass.hassUrl ? this._hass.hassUrl(signed.path) : signed.path;
-      // The link stays, for a browser that blocks the tab from opening itself.
-      this._els.toast.classList.remove("err");
-      this._els.toast.innerHTML = `<a target="_blank" rel="noopener" href="${esc(url)}">Open the sheet (${sheet.labels} label${sheet.labels === 1 ? "" : "s"})</a> and print it at 100 %, not “fit to page”.`;
-      this._els.toast.querySelector("a").click();
+      await this._openSheet(sheet.id, `Open the sheet (${sheet.labels} label${sheet.labels === 1 ? "" : "s"})`, PRINT_FULL_SIZE);
     } catch (e) {
       this._toast(`Could not make the sheet: ${e.body?.message || e.message || e}`, true);
     } finally {
@@ -1813,12 +1999,126 @@ class BtsCellsCard extends BtsBase {
   getCardSize() { return 10; }
 }
 
+/* ---------------------------------------------------------------- packs card */
+
+class BtsPacksCard extends BtsBase {
+  setConfig(config) {
+    this._config = { ...config };
+  }
+
+  static getStubConfig() { return {}; }
+
+  async _init() {
+    this.shadowRoot.innerHTML = `
+      <style>${STYLE}</style>
+      <ha-card>
+        <div class="hdr"><span class="grow">Battery packs</span><span class="pill count"></span></div>
+        <div class="pick">
+          <label class="muted" style="font-size:13px"><input type="checkbox" class="old"> Show packs taken apart</label>
+          <label class="muted" style="font-size:13px" title="Use a sheet that already has labels missing">First free label
+            <input type="number" class="first" min="1" max="30" value="1" style="width:52px;height:30px"></label>
+          <span style="flex:1"></span>
+          <button class="btn" data-a="reload"><ha-icon icon="mdi:refresh"></ha-icon>Reload</button>
+        </div>
+        <div class="toast"></div>
+        <div class="packs"></div>
+      </ha-card>`;
+    const $ = (q) => this.shadowRoot.querySelector(q);
+    this._els = { count: $(".count"), old: $(".old"), first: $(".first"), toast: $(".toast"), packs: $(".packs") };
+    this._packs = [];
+    this._els.old.onchange = () => this._render();
+    $('[data-a="reload"]').onclick = () => this._load();
+    this._els.packs.onclick = (e) => {
+      const btn = e.target.closest("button[data-a]");
+      if (btn) this._press(btn.dataset.a, this._packs.find((p) => p.serial === btn.closest(".pk").dataset.s), btn);
+    };
+    this._listen();
+    await this._load();
+  }
+
+  connectedCallback() { if (this._els) this._listen(); }
+
+  disconnectedCallback() {
+    window.removeEventListener("bts-packs-changed", this._changed);
+    this._changed = null;
+  }
+
+  /* A pack built in the cells card on the same dashboard shows up here at once. */
+  _listen() {
+    if (this._changed) return;
+    this._changed = () => this._load();
+    window.addEventListener("bts-packs-changed", this._changed);
+  }
+
+  async _load() {
+    try {
+      this._packs = (await this._api("packs")).packs || [];
+      this._render();
+    } catch (e) {
+      this._toast(`Cannot reach the cycle log: ${e.body?.message || e.message || e}`, true);
+    }
+  }
+
+  _render() {
+    const packs = this._packs.filter((p) => this._els.old.checked || !p.disbanded);
+    const built = this._packs.filter((p) => !p.disbanded).length;
+    this._els.count.textContent = `${built} pack${built === 1 ? "" : "s"}`;
+    const open = new Set([...this._els.packs.querySelectorAll("details[open]")].map((d) => d.closest(".pk").dataset.s));
+    this._els.packs.innerHTML = packs.length
+      ? packs.map((p) => `<div class="pk" data-s="${esc(p.serial)}">
+          <div class="pk-t"><b>${esc(p.serial)}</b>${p.name ? `<span>${esc(p.name)}</span>` : ""}
+            <span class="muted">${p.parallel}P${p.series}S · ${p.cells} × ${esc(p.cell_type)} · ${fmtDate(p.created)}${p.disbanded ? ` · taken apart ${fmtDate(p.disbanded)}` : ""}</span></div>
+          <div style="margin-top:4px;font-size:13px"><b>${ah(p.usable_mah)}</b> · <b>${wh(p.usable_mwh)}</b> usable · <b>${fmtNum(p.balance_pct, 1)} %</b> balanced</div>
+          <details ${open.has(p.serial) ? "open" : ""}><summary>Cells and blocks</summary>${packBody(p)}</details>
+          <div class="pk-b">
+            ${p.disbanded ? "" : `<button class="btn" data-a="labels"><ha-icon icon="mdi:printer"></ha-icon>Labels</button>`}
+            <button class="btn" data-a="list"><ha-icon icon="mdi:format-list-checks"></ha-icon>Pick list</button>
+            <button class="btn" data-a="rename"><ha-icon icon="mdi:pencil"></ha-icon>Rename</button>
+            ${p.disbanded ? "" : `<button class="btn" data-a="disband"><ha-icon icon="mdi:package-variant"></ha-icon>Take apart</button>`}
+          </div></div>`).join("")
+      : `<p class="muted">No packs yet. Select cells in the tested cells card and use Build packs.</p>`;
+  }
+
+  async _press(action, pack, btn) {
+    const path = `lion_lvrt/packs/${encodeURIComponent(pack.serial)}/`;
+    let body = null;
+    if (action === "rename") {
+      const name = prompt(`Name of ${pack.serial}`, pack.name);
+      if (name === null) return;
+      body = { name: name.trim().slice(0, 60) };
+    }
+    if (action === "disband" && !confirm(`Take ${pack.serial}${pack.name ? ` “${pack.name}”` : ""} apart?\n\nIts ${pack.cells} cells can then be used in other packs. The number ${pack.serial} is not given out again.`)) return;
+    btn.classList.add("busy");
+    try {
+      if (action === "list") await this._pickLists([pack.serial]);
+      else if (action === "labels") await this._packLabels([pack.serial], { skip: labelSkip(this._els.first), ...printOffset() });
+      else {
+        await this._hass.callApi("POST", path + action, body || {});
+        this._toast("");
+        await this._load();
+      }
+    } catch (e) {
+      this._toast(e.body?.message || e.message || String(e), true);
+    } finally {
+      btn.classList.remove("busy");
+    }
+  }
+
+  _toast(text, err = false) {
+    this._els.toast.textContent = text || "";
+    this._els.toast.classList.toggle("err", !!err);
+  }
+
+  getCardSize() { return 8; }
+}
+
 /* A copy left from the old bts_log resource may have been here first; defining
  * a name twice throws and would take the other cards down with it. */
 for (const [name, card] of [
   ["bts-slot-card", BtsSlotCard],
   ["bts-history-card", BtsHistoryCard],
   ["bts-cells-card", BtsCellsCard],
+  ["bts-packs-card", BtsPacksCard],
 ]) {
   if (!customElements.get(name)) customElements.define(name, card);
   else console.warn(`BTS: ${name} is already defined. Remove the old /local/bts/bts-cards.js dashboard resource.`);
@@ -1827,6 +2127,7 @@ window.customCards = window.customCards || [];
 window.customCards.push(
   { type: "bts-slot-card", name: "BTS slot", description: "Live BTS slot chart with controls and scanner" },
   { type: "bts-history-card", name: "BTS cell history", description: "Last discharge of a cell versus others of its type" },
-  { type: "bts-cells-card", name: "BTS cells and labels", description: "Every tested cell, with label printing" }
+  { type: "bts-cells-card", name: "BTS cells and labels", description: "Every tested cell, with label printing and the pack builder" },
+  { type: "bts-packs-card", name: "BTS packs", description: "Battery packs built from tested cells, with pick lists" }
 );
 console.info(`%c BTS-CARDS %c v${BTS_VERSION} `, "color:#fff;background:#03807C;font-weight:bold", "color:#03807C");

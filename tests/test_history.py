@@ -189,7 +189,7 @@ async def test_a_label_sheet_opens_through_a_signed_path(
         "/api/lion_lvrt/labels", json={"serials": ["VTC5-000001"], "skip": 4}
     )
     assert response.status == 200
-    path = f"/api/lion_lvrt/labels/{(await response.json())['id']}"
+    path = f"/api/lion_lvrt/sheets/{(await response.json())['id']}"
 
     socket = await hass_ws_client(hass)
     await socket.send_json({"id": 1, "type": "auth/sign_path", "path": path})
@@ -212,6 +212,66 @@ async def test_labels_are_refused_for_a_cell_never_logged(
     )
     assert response.status == 400
     assert "VTC5-999999" in (await response.json())["message"]
+
+
+async def test_packs_are_planned_used_and_taken_apart(
+    hass, history, hass_client
+) -> None:
+    pytest.importorskip("reportlab")
+    from tests.test_history_store import add_run
+
+    serials = [f"VTC5-{n:06d}" for n in range(1, 10)]
+    for n, serial in enumerate(serials):
+        add_run(history.store, serial, "discharge", 1000 * (n + 1), mah=2200 + 7 * n)
+    client = await hass_client()
+    api = "/api/lion_lvrt/"
+    shape = {"parallel": 2, "series": 2}
+
+    response = await client.post(
+        api + "packs/plan", json={**shape, "count": 2, "serials": serials}
+    )
+    plan = await response.json()
+    assert response.status == 200, plan
+    assert len(plan["packs"]) == 2 and len(plan["unused"]) == 1
+    assert (await (await client.get(api + "packs")).json())["packs"] == []
+
+    packs = [
+        {"name": f"Drill {n}", "blocks": [[c["serial"] for c in b["cells"]] for b in p["blocks"]]}
+        for n, p in enumerate(plan["packs"], 1)
+    ]
+    response = await client.post(api + "packs", json={**shape, "packs": packs})
+    made = (await response.json())["packs"]
+    assert [p["serial"] for p in made] == ["PACK-0001", "PACK-0002"]
+    assert [p["usable_mah"] for p in made] == [p["usable_mah"] for p in plan["packs"]]
+
+    # The same cells again: a second click, or another browser.
+    response = await client.post(api + "packs", json={**shape, "packs": packs})
+    assert response.status == 400
+    assert "already in PACK-0001" in (await response.json())["message"]
+
+    response = await client.post(
+        api + "pick_lists", json={"packs": ["PACK-0001", "PACK-0002"]}
+    )
+    sheet = await client.get(api + "sheets/" + (await response.json())["id"])
+    assert (await sheet.read()).startswith(b"%PDF")
+
+    response = await client.post(
+        api + "pack_labels", json={"packs": ["PACK-0001", "PACK-0002"], "skip": 3}
+    )
+    drawn = await response.json()
+    assert drawn["labels"] == 10  # 4 cells and the pack itself, twice
+    sheet = await client.get(api + "sheets/" + drawn["id"])
+    assert (await sheet.read()).startswith(b"%PDF")
+
+    assert (
+        await client.post(api + "packs/PACK-0001/rename", json={"name": "Saw"})
+    ).status == 200
+    assert (await client.post(api + "packs/PACK-0002/disband")).status == 200
+    response = await client.post(api + "pack_labels", json={"packs": ["PACK-0002"]})
+    assert response.status == 400
+    cells = (await (await client.get(api + "summaries")).json())["cells"]
+    assert {c["pack"]["name"] for c in cells if c["pack"]} == {"Saw"}
+    assert sum(1 for c in cells if c["pack"]) == 4
 
 
 async def test_the_api_answers_with_the_tester_off(hass, history, hass_client) -> None:

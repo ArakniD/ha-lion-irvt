@@ -21,3 +21,5 @@ home-assistant-frontend
 
 # Draws the label sheets.
 reportlab>=4.2.0
+# Reads them back, to check what is on them.
+pymupdf

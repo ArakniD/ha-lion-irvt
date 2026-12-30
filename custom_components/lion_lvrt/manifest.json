@@ -22,5 +22,5 @@
     "python-can>=4.3.0",
     "reportlab>=4.2.0"
   ],
-  "version": "1.5.0"
+  "version": "1.6.0"
 }
