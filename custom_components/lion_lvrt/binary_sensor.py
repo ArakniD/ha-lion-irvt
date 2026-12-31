@@ -113,9 +113,8 @@ SLOT_BINARY_SENSORS: tuple[SlotBinaryDescription, ...] = (
         translation_key="overcurrent_trip",
         device_class=BinarySensorDeviceClass.PROBLEM,
         entity_category=EntityCategory.DIAGNOSTIC,
-        # NEVER SET on the current build: every hardware trip source is masked
-        # (BTS_TRIP_HW_CHn_ENABLED is false for all eight), so epwmTripISR()
-        # is never entered. The software over-current path brings the PWM down
+        # The hardware comparator only (9.75 A), or a soft start that ran out
+        # of attempts. The software over-current path (9 A) brings the PWM down
         # without raising this bit. Do not use it as the fault indicator -
         # that is the `fault` sensor.
         value_fn=lambda s: bool(s.status_bits & StatusBit.OVERCURRENT_TRIP),

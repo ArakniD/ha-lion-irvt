@@ -176,12 +176,16 @@ bench operator sometimes needs it, but it logs a warning every time.
 
 Worth knowing before you file one:
 
-* **The over-current trip flag is never set.** Every hardware trip source is
-  masked in this firmware build, so `binary_sensor.*_over_current_trip` stays
-  off even during a software over-current. Use the **fault** sensor instead.
-* **Voltage and current come from the 12-bit internal ADC**, not the 16-bit
-  converter, despite what the register names suggest. Where a register
-  transport is configured the 16-bit sense values are available too.
+* **The over-current trip flag is only the hardware trip.**
+  `binary_sensor.*_over_current_trip` comes on when a slot's comparator trips,
+  at 9.75 A in either direction, or when a start keeps tripping and is given
+  up. The software trip below it, at 9 A, does not set it. Use the **fault**
+  sensor to see why a run stopped.
+* **Voltage and current are the 16-bit ADS131M08**, the converter the control
+  loop regulates on, here and on the tester's own display. The unit also has a
+  12-bit path in its internal ADC, which it keeps for its own checks. Tester
+  firmware before v0.3.0 reported that one instead, so its readings can be a
+  few percent off.
 * **Result timestamps are not wall-clock.** `completed_uptime_s` is seconds of
   proxy uptime — the device has no real-time clock. Stamp your own on retrieval.
 * **A charge total and a discharge total coexist.** Each direction's

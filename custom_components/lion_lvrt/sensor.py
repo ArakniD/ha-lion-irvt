@@ -2,15 +2,15 @@
 
 WHICH MEASUREMENT PATH IS REPORTED
 ----------------------------------
-A slot has two independent measurement paths, and the naming on the wire is
-the opposite of what it suggests: ``eChX_CellVoltage`` is the **12-bit
-internal ADC**, while the 16-bit ADS131M08 values live in the sense registers.
+Voltage and current are the **16-bit ADS131M08** on every transport: the
+converter the loop regulates against, the unit's counters integrate, and the
+tester's own display shows. The BLE and HTTP records are filled from it by the
+proxy, and the CAN transport reads its registers.
 
-The BLE slot record carries only the 12-bit path, so that is what a BLE-only
-setup reports. Where a register transport is configured, the 16-bit sense
-values are exposed as separate entities rather than silently substituted -
-an operator comparing a dashboard against a meter needs to know which
-converter produced the number.
+The registers are named the other way round from what one would guess:
+``eChX_SenseVoltage`` is the ADS131M08, and ``eChX_CellVoltage`` is the 12-bit
+internal ADC. The proxy sent the 12-bit pair until 2026-10-29 (firmware
+v0.3.0, ``BLE_PROTO_VERSION`` 8), so a unit older than that still does.
 """
 
 from __future__ import annotations
