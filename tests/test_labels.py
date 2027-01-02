@@ -36,6 +36,22 @@ def test_sheet_page_count_follows_the_skipped_positions() -> None:
     assert pages(render_labels(cells[:1], skip=LABELS_PER_SHEET - 1)) == 1
 
 
+def test_a_used_sheet_is_printed_from_the_first_label_left_on_it() -> None:
+    """7 used: the first goes to row 3, middle, and the next page starts at 1."""
+    pymupdf = pytest.importorskip("pymupdf")
+    pytest.importorskip("reportlab")
+    cells = [CellLabel(f"VTC5-{n:06d}") for n in range(24)]
+    first, second = pymupdf.open(stream=render_labels(cells, skip=7))
+
+    def place(page, number: str) -> tuple[int, int]:
+        x, y, *_ = next(w for w in page.get_text("words") if w[4] == number)
+        return int((y - TOP_MARGIN) // LABEL_H), int((x - LEFT_MARGIN) // PITCH_X)
+
+    assert place(first, "000000") == (2, 1)
+    assert place(first, "000022") == (9, 2)
+    assert place(second, "000023") == (0, 0)
+
+
 def test_a_cell_with_no_figures_still_prints() -> None:
     pytest.importorskip("reportlab")
     assert render_labels([CellLabel("VTC5-000001")]).startswith(b"%PDF")

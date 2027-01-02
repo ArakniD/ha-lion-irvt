@@ -370,7 +370,7 @@ Scanning a scrapped cell gives a warning, and Auto start does not start it.
 On the cells card, sort by any column, tick the cells worth keeping and press
 **Print labels**. You get a PDF for A4 sheets of 30 labels, 3 x 10, each
 63.5 x 26.5 mm. Print it at 100 %, not "fit to page". To use up a sheet that
-already has labels missing, set **First free label**; labels are counted across,
+already has labels missing, set **Print from label**; labels are counted across,
 then down. If your printer is off by a millimetre, correct it under **Printer
 alignment**.
 

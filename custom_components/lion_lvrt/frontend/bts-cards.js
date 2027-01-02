@@ -17,7 +17,7 @@
  * the population as it runs.
  */
 
-const BTS_VERSION = "1.7.0";
+const BTS_VERSION = "1.7.1";
 const VENDOR = new URL("vendor/", import.meta.url).href;
 
 /* ---------------------------------------------------------------- loading */
@@ -1148,6 +1148,12 @@ const STYLE = `
   .pk-b .btn { height: 36px; width: auto; padding: 0 12px; flex-direction: row; gap: 6px; }
   .pk-b .btn ha-icon { --mdc-icon-size: 18px; }
   .warn { color: var(--error-color, #db4437); font-size: 13px; margin-top: 8px; }
+  .from { font-size: 13px; color: var(--primary-text-color); white-space: nowrap; align-self: center; }
+  .from input.start { width: 58px; height: 32px; border-radius: 5px; border: 1px solid var(--divider-color, #ccc); padding: 0 6px; box-sizing: border-box;
+                 font-size: 14px; background: var(--card-background-color, #fff); color: var(--primary-text-color); }
+  .from .where { display: inline-block; min-width: 88px; color: var(--secondary-text-color); font-size: 12px; }
+  .toast .again { all: unset; cursor: pointer; color: var(--teal, #03807C); font-weight: bold; text-decoration: underline; }
+  .toast .again:focus-visible { outline: 2px solid var(--teal, #03807C); }
   .toast a { color: var(--teal, #03807C); font-weight: bold; }
   .pick .btn { height: 40px; width: 90px; flex-direction: row; gap: 6px; }
   .pick .btn.wide { width: 130px; }
@@ -1194,9 +1200,12 @@ const STYLE = `
 
 /* ---------------------------------------------------------------- base */
 
-const PRINT_FULL_SIZE = " and print it at 100 %, not “fit to page”.";
+/* Where on the sheet printing starts, for a sheet that has labels missing. */
+const LABELS_ACROSS = 3;
+const START_FIELD = `<span class="from"><label title="For a sheet that already has labels missing. Counted across, then down.">Print from label
+  <input type="number" class="start" min="1" max="30" value="1"></label> <span class="where"></span></span>`;
 
-/* A label position typed as "first free label", as the number of labels to skip. */
+/* What is typed there, as the number of labels to skip. */
 function labelSkip(input) {
   const top = Number(input.max) || 30;
   return Math.min(top, Math.max(1, Math.round(Number(input.value)) || 1)) - 1;
@@ -1258,6 +1267,45 @@ class BtsBase extends HTMLElement {
     });
   }
 
+  /* A card may show "print from label" in more than one place: they move
+   * together, and `changed` hears of it. */
+  _wireStart(changed) {
+    this._startChanged = changed;
+    this.shadowRoot.addEventListener("input", (e) => {
+      if (e.target.matches(".start")) this._setStart(e.target.value, e.target);
+    });
+    // Once typing is done, show the number that will be used.
+    this.shadowRoot.addEventListener("change", (e) => {
+      if (e.target.matches(".start")) this._setStart(labelSkip(e.target) + 1);
+    });
+    this._setStart(1);
+  }
+
+  _setStart(value, typing = null) {
+    for (const input of this.shadowRoot.querySelectorAll(".start")) {
+      if (input !== typing) input.value = value;
+      const skip = labelSkip(input);
+      input.closest(".from").querySelector(".where").textContent = skip
+        ? `row ${Math.floor(skip / LABELS_ACROSS) + 1}, ${["left", "middle", "right"][skip % LABELS_ACROSS]}` : "a new sheet";
+    }
+    if (this._startChanged) this._startChanged();
+  }
+
+  _skip() {
+    return labelSkip(this.shadowRoot.querySelector(".start"));
+  }
+
+  /* Open a label sheet, and say what is left of the last page for next time. */
+  async _openLabels(sheet, skip) {
+    const top = Number(this.shadowRoot.querySelector(".start").max) || 30;
+    const next = ((skip + sheet.labels) % top) + 1;
+    await this._openSheet(sheet.id, `Open the sheet (${sheet.labels} label${sheet.labels === 1 ? "" : "s"})`,
+      " and print it at 100 %, not “fit to page”. " +
+      (next === 1 ? "It fills the last page." : `The last page then has labels ${next} to ${top} free. <button class="again">Print from ${next} next time</button>`));
+    const again = this._els.toast.querySelector(".again");
+    if (again) again.onclick = () => { this._setStart(next); again.remove(); };
+  }
+
   /* A PDF needs the user's token, which a new tab cannot send: open it through
    * a signed address. The link stays in the message, for a browser that blocks
    * the tab from opening itself. */
@@ -1273,7 +1321,7 @@ class BtsBase extends HTMLElement {
    * one for the outside of each pack. `layout` is where on the sheet they go. */
   async _packLabels(serials, layout) {
     const sheet = await this._hass.callApi("POST", "lion_lvrt/pack_labels", { packs: serials, ...layout });
-    await this._openSheet(sheet.id, `Open the sheet (${sheet.labels} labels)`, PRINT_FULL_SIZE);
+    await this._openLabels(sheet, layout.skip);
   }
 
   async _pickLists(serials) {
@@ -1780,8 +1828,7 @@ class BtsCellsCard extends BtsBase {
         <div class="muted" style="font-size:11px;margin-top:4px">* The charge started part-full or on a warm cell, so ΔT reads low. Printed with the asterisk.</div>
         <div class="print">
           <span class="sum"></span>
-          <label title="Use a sheet that already has labels missing">First free label
-            <input type="number" class="first" min="1" max="30" value="1"></label>
+          ${START_FIELD}
           <button class="btn" data-a="scrap" disabled></button>
           <button class="btn go" data-a="print" disabled><ha-icon icon="mdi:printer"></ha-icon>Print labels</button>
         </div>
@@ -1809,7 +1856,7 @@ class BtsCellsCard extends BtsBase {
     const $ = (q) => this.shadowRoot.querySelector(q);
     this._els = {
       type: $("select.type"), use: $("select.use"), body: $("tbody"), all: $(".all"), count: $(".count"), sum: $(".sum"),
-      first: $(".first"), dx: $(".dx"), dy: $(".dy"), outline: $(".outline"), print: $('[data-a="print"]'), scrap: $('[data-a="scrap"]'), toast: $(".toast"),
+      dx: $(".dx"), dy: $(".dy"), outline: $(".outline"), print: $('[data-a="print"]'), scrap: $('[data-a="scrap"]'), toast: $(".toast"),
       packs: $(".count[type]"), par: $(".par"), ser: $(".ser"), pname: $(".pname"), need: $(".need"), match: $('[data-a="match"]'), plan: $(".plan"),
     };
     this._els.type.onchange = () => this._render();
@@ -1823,7 +1870,7 @@ class BtsCellsCard extends BtsBase {
     this._els.scrap.onclick = () => this._scrap();
     this._els.packs.oninput = this._els.par.oninput = this._els.ser.oninput = () => this._renderPicked();
     this._els.match.onclick = () => this._match();
-    this._els.first.oninput = () => this._renderPicked();
+    this._wireStart(() => this._renderPicked());
     this._els.all.onchange = () => {
       for (const c of this._shown()) this._picked[this._els.all.checked ? "add" : "delete"](c.serial);
       this._render();
@@ -1855,7 +1902,7 @@ class BtsCellsCard extends BtsBase {
       const d = await this._api("summaries");
       this._cells = d.cells || [];
       this._perSheet = d.labels_per_sheet || 30;
-      this._els.first.max = this._perSheet;
+      for (const input of this.shadowRoot.querySelectorAll(".start")) input.max = this._perSheet;
       const known = new Set(this._cells.map((c) => c.serial));
       for (const s of [...this._picked]) if (!known.has(s)) this._picked.delete(s);
       fillTypes(this._els.type, this._cells);
@@ -2018,8 +2065,9 @@ class BtsCellsCard extends BtsBase {
         d.packs.map((p) => `<div style="margin-top:6px">Write <b>${esc(p.serial)}</b> on ${p.name ? `“${esc(p.name)}”` : "the pack"} · ${ah(p.usable_mah)}, ${wh(p.usable_mwh)}, ${fmtNum(p.balance_pct, 1)} % balanced</div>`).join("") +
         `<div class="pk-b">
           <button class="btn go" data-a="lists"><ha-icon icon="mdi:format-list-checks"></ha-icon>Print pick list${d.packs.length > 1 ? "s" : ""}</button>
-          <button class="btn go" data-a="labels"><ha-icon icon="mdi:printer"></ha-icon>Print pack labels</button></div>
-        <div class="muted" style="font-size:12px;margin-top:6px">One label per cell with its pack and place, and one for the outside of each pack. They start at the first free label set above.</div></div>`;
+          <button class="btn go" data-a="labels"><ha-icon icon="mdi:printer"></ha-icon>Print pack labels</button>${START_FIELD}</div>
+        <div class="muted" style="font-size:12px;margin-top:6px">One label per cell with its pack and place, and one for the outside of each pack. The pick list goes on plain paper.</div></div>`;
+      this._setStart(this._skip() + 1);
       const serials = d.packs.map((p) => p.serial);
       const print = (what, job) => job.catch((e) => this._toast(`Could not make the ${what}: ${e.body?.message || e.message || e}`, true));
       this._els.plan.querySelector('[data-a="lists"]').onclick = () => print("pick list", this._pickLists(serials));
@@ -2030,10 +2078,6 @@ class BtsCellsCard extends BtsBase {
       btn.removeAttribute("disabled");
       this._els.plan.querySelector(".pk-b").insertAdjacentHTML("afterend", `<div class="warn">Nothing was saved: ${esc(e.body?.message || e.message || e)}</div>`);
     }
-  }
-
-  _skip() {
-    return labelSkip(this._els.first);
   }
 
   /* Where the labels go on the sheet. The printer's offset is remembered. */
@@ -2049,10 +2093,8 @@ class BtsCellsCard extends BtsBase {
     const serials = this._sorted(this._cells.filter((c) => this._picked.has(c.serial))).map((c) => c.serial);
     btn.classList.add("busy");
     try {
-      const sheet = await this._hass.callApi("POST", "lion_lvrt/labels", {
-        serials, ...this._layout(),
-      });
-      await this._openSheet(sheet.id, `Open the sheet (${sheet.labels} label${sheet.labels === 1 ? "" : "s"})`, PRINT_FULL_SIZE);
+      const layout = this._layout();
+      await this._openLabels(await this._hass.callApi("POST", "lion_lvrt/labels", { serials, ...layout }), layout.skip);
     } catch (e) {
       this._toast(`Could not make the sheet: ${e.body?.message || e.message || e}`, true);
     } finally {
@@ -2084,8 +2126,7 @@ class BtsPacksCard extends BtsBase {
         <div class="hdr"><span class="grow">Battery packs</span><span class="pill count"></span></div>
         <div class="pick">
           <label class="muted" style="font-size:13px"><input type="checkbox" class="old"> Show packs taken apart</label>
-          <label class="muted" style="font-size:13px" title="Use a sheet that already has labels missing">First free label
-            <input type="number" class="first" min="1" max="30" value="1" style="width:52px;height:30px"></label>
+          ${START_FIELD}
           <span style="flex:1"></span>
           <button class="btn" data-a="reload"><ha-icon icon="mdi:refresh"></ha-icon>Reload</button>
         </div>
@@ -2093,8 +2134,9 @@ class BtsPacksCard extends BtsBase {
         <div class="packs"></div>
       </ha-card>`;
     const $ = (q) => this.shadowRoot.querySelector(q);
-    this._els = { count: $(".count"), old: $(".old"), first: $(".first"), toast: $(".toast"), packs: $(".packs") };
+    this._els = { count: $(".count"), old: $(".old"), toast: $(".toast"), packs: $(".packs") };
     this._packs = [];
+    this._wireStart();
     this._els.old.onchange = () => this._render();
     $('[data-a="reload"]').onclick = () => this._load();
     this._els.packs.onclick = (e) => {
@@ -2160,7 +2202,7 @@ class BtsPacksCard extends BtsBase {
     btn.classList.add("busy");
     try {
       if (action === "list") await this._pickLists([pack.serial]);
-      else if (action === "labels") await this._packLabels([pack.serial], { skip: labelSkip(this._els.first), ...printOffset() });
+      else if (action === "labels") await this._packLabels([pack.serial], { skip: this._skip(), ...printOffset() });
       else {
         await this._hass.callApi("POST", path + action, body || {});
         this._toast("");
